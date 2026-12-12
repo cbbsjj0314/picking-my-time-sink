@@ -103,11 +103,14 @@ ccu_period_metrics AS (
         END AS delta_period_peak_ccu_7d_pct
     FROM ccu_window_rollups
 ),
+raw_ccu_distinct_buckets AS (
+    SELECT DISTINCT bucket_time FROM fact_steam_ccu_30m
+),
 raw_ccu_complete_dates AS (
     SELECT (bucket_time AT TIME ZONE 'Asia/Seoul')::DATE AS bucket_date
-    FROM fact_steam_ccu_30m
+    FROM raw_ccu_distinct_buckets
     GROUP BY (bucket_time AT TIME ZONE 'Asia/Seoul')::DATE
-    HAVING COUNT(DISTINCT bucket_time) = 48
+    HAVING COUNT(*) = 48
 ),
 raw_ccu_anchor AS (
     SELECT MAX(bucket_date) AS anchor_date
@@ -134,10 +137,15 @@ raw_ccu_window_rollups AS (
         ) AS previous_observed_player_hours_7d
     FROM active_games AS ag
     CROSS JOIN raw_ccu_anchor AS rca
+    CROSS JOIN LATERAL (
+        SELECT MIN(bucket_time) AS first_bucket, MAX(bucket_time) AS last_bucket
+        FROM raw_ccu_distinct_buckets
+        WHERE (bucket_time AT TIME ZONE 'Asia/Seoul')::DATE
+            BETWEEN rca.anchor_date - 13 AND rca.anchor_date
+    ) AS bounds
     LEFT JOIN fact_steam_ccu_30m AS raw_ccu
         ON raw_ccu.canonical_game_id = ag.canonical_game_id
-       AND (raw_ccu.bucket_time AT TIME ZONE 'Asia/Seoul')::DATE
-            BETWEEN rca.anchor_date - 13 AND rca.anchor_date
+       AND raw_ccu.bucket_time BETWEEN bounds.first_bucket AND bounds.last_bucket
     GROUP BY ag.canonical_game_id, rca.anchor_date
 ),
 estimated_player_hours_metrics AS (
