@@ -55,7 +55,12 @@ def test_explore_view_uses_strict_raw_30m_player_hours_windows() -> None:
     assert "raw_ccu_anchor" in sql
     assert "raw_ccu_complete_dates" in sql
     assert "select min(bucket_time) as first_bucket, max(bucket_time) as last_bucket" in sql
-    assert "between rca.anchor_date - 13 and rca.anchor_date" in sql
+    assert (
+        "from raw_ccu_distinct_buckets\n"
+        "        where (bucket_time at time zone 'asia/seoul')::date\n"
+        "            between rca.anchor_date - 13 and rca.anchor_date\n"
+        "    ) as bounds"
+    ) in sql
     assert "left join fact_steam_ccu_30m as raw_ccu" in sql
     assert "raw_ccu.bucket_time between bounds.first_bucket and bounds.last_bucket" in sql
     assert "raw_ccu.ccu::double precision * 0.5" in sql
