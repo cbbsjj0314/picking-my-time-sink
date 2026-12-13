@@ -1,6 +1,6 @@
 # Trusted Mapping Promotion Execution Contract
 
-**Status** · Draft / Local preparation. **Risk Level** · High. **Review Level** · Fresh-context, Pending. **Human Gate** · Required, Pending.
+**Status** · Draft / Local preparation. **Risk Level** · High. **Review Level** · Fresh-context (focused delta review), Pending. **Human Gate** · Required, Pending. **Pre-Gate Merge Allowed** · No. **Production execution** · Not authorized.
 
 ## Authority and scope
 
@@ -10,18 +10,25 @@
 
 ## Fresh-context review and Human Gate
 
-**Package reference** · `PMTS-TMP-EXEC-02`. Private seal은 이 reference를 이 문서의 정확한 revision, 기존 승인 manifest, 승인 당시 overlap 근거, 일회성 promotion·recovery 절차, verification 코드 및 실행 parameter 규칙과 연결한다. Manifest 원본과 row-level approval provenance를 재사용한다. 실행 입력은 private seal과 실제 bytes를 대조하고 160개 고유 category, 157개 고유 target 및 필수 provenance를 확인한다. Identifier 정규화, 재분류, target 교체 및 subset 실행을 금지한다.
+**Package reference** · `PMTS-TMP-EXEC-03`. Private seal은 이 reference를 이 문서의 정확한 revision, 기존 승인 manifest, 승인 당시 overlap 근거, 일회성 promotion·recovery 절차, verification 코드 및 실행 parameter 규칙과 연결한다. Manifest 원본과 row-level approval provenance를 재사용한다. 실행 입력은 private seal과 실제 bytes를 대조하고 160개 고유 category, 157개 고유 target 및 필수 provenance를 확인한다. Identifier 정규화, 재분류, target 교체 및 subset 실행을 금지한다.
 
 Fresh-context review와 Human Gate는 같은 package reference와 contract revision을 지목하고 private seal을 각각 확인한다. Human Gate에서 확정되는 실행 입력은 검토된 parameter 규칙에 따라 별도 private record로 기록하고 해당 bytes의 SHA-256을 승인 근거에 연결한다. 실행 시 independent review 및 Human Gate 기록의 reference, 실제 입력과 digest를 확인한다. Package bytes, contract revision 또는 parameter 규칙의 material change에는 새 package reference와 재검토 및 재승인이 필요하다. 검토된 규칙 내에서 이미 확정된 값이 바뀌면 해당 Human Gate 승인을 갱신한다. 변경으로 검토한 의미나 영향 범위가 달라지면 재검토도 필요하다.
 
 | Human이 확정할 항목 | Pending 결정 |
 | --- | --- |
 | 운영 권한 | 2026-10-14 제한 해석 또는 exact batch 예외, authoritative writer/DB/schema/role, 실행 window, mapping writer 및 관련 DDL 작업 배제, explicit execution handoff |
-| Provenance | `source_kind = 'human_identity_review'`와 `reviewed_by = 'local_operator'`를 제안한다. `local_operator`는 attestation 주체를 나타내는 label 후보이며 현재 repository에서 사용 관례를 확인하지 못했다. Human이 label과 의미를 확정한다. `reviewed_at`에는 실제 Human batch attestation 시각과 timezone을 기록한다. |
 | Batch와 제품 영향 | 기존에 확인된 batch 내부 및 pre-existing trusted mapping과의 many-to-one 관계, tracking 상태와 독립적인 identity 정책, `Combined` 영향 |
 | Recovery | 승인 가능한 exact-batch 삭제 범위와 발동 조건. 실행 시 별도 승인된 recovery record로 receipt, 소유권 연속성, 후속 영향, writer 및 window를 확인한다. |
 
-Human은 runbook에 따라 같은 Draft PR에 Human Gate를 직접 comment 또는 review로 게시한다. Fresh-context review는 별도 read-only context에서 lock과 transaction, input binding, 검증 및 recovery evidence, privacy와 `Combined` 영향을 검토한다. Blocking finding을 해결하고 runbook의 human-authored evidence로 `Passed`를 확인한다. `PMTS-TMP-EXEC-02`에는 역할 경계 변경에 대한 focused Fresh-context review, 새 Human Gate 및 별도 explicit execution handoff가 필요하다. 이 batch에는 pre-gate merge 허용 근거가 없다. Public evidence는 package reference, 식별 가능한 contract revision, sanitized aggregate, 승인 범위와 최종 상태로 제한한다. Exact digest, private 경로, SQL, manifest, row-level provenance와 before/after image 및 receipt는 private으로 관리한다. 자격 증명은 package 및 receipt에 저장하지 않는다.
+기존 [Human identity attestation](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7615713050)의 `source_kind = 'human_identity_review'`, `reviewed_by = 'local_operator'`, `reviewed_at = 2026-12-11T09:13:21Z`를 유지한다. 새 실행 승인의 게시 시각으로 대체하지 않는다. `PMTS-TMP-EXEC-02`의 [독립 검토](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7620539447)와 [만료된 실행 승인](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7622177120)은 과거 근거로만 보존한다.
+
+Human은 runbook에 따라 같은 Draft PR에 Human Gate를 직접 comment 또는 review로 게시한다. Fresh-context review는 별도 read-only context에서 lock과 transaction, input binding, 검증 및 recovery evidence, privacy와 `Combined` 영향을 검토한다. Blocking finding을 해결하고 runbook의 human-authored evidence로 `Passed`를 확인한다. `PMTS-TMP-EXEC-03`에는 serving 기준과 preflight, 입력 및 seal 변경에 대한 focused Fresh-context review, 새 Human Gate 및 별도 explicit execution handoff가 필요하다. 이 batch에는 pre-gate merge 허용 근거가 없다. Public evidence는 package reference, 식별 가능한 contract revision, sanitized aggregate, 승인 범위와 최종 상태로 제한한다. Exact digest, private 경로, SQL, manifest, row-level provenance와 before/after image 및 receipt는 private으로 관리한다. 자격 증명은 package 및 receipt에 저장하지 않는다.
+
+## Serving prerequisites
+
+[PR #205 적용 근거](https://github.com/cbbsjj0314/picking-my-time-sink/pull/205#issuecomment-7667369036)의 [`024_srv_game_explore_period_metrics.sql`](https://github.com/cbbsjj0314/picking-my-time-sink/blob/93299c6987d45ecadc7275be684cbc8f61285f22/sql/postgres/024_srv_game_explore_period_metrics.sql)과 같은 revision의 `010_fact_steam_ccu_30m.sql`, `020_srv_game_latest_ccu.sql`을 private seal에 연결한다. 해당 적용은 mapping 실행 권한을 부여하지 않는다.
+
+`024`의 게임별 `LIMIT 1`은 `srv_game_latest_ccu`가 게임당 최대 한 행을 반환한다는 전제에 의존한다. 쓰기 전과 별도 read-only 검증에서 대상 schema의 `020`·`024` 정의와 참조 대상, `020`의 게임별 `DISTINCT ON`과 최신 bucket 우선 정렬, `dim_game`·`tracked_game`의 게임 PK, `fact_steam_ccu_30m`의 `(canonical_game_id, bucket_time)` PK 및 아래 Steam identity 유일성을 확인한다. 전제가 다르면 중단한다. 기존 serving assertion과 statement 15초, lock 2초, idle transaction 20초, 전체 작업 90초 한도를 유지한다.
 
 ## Promotion procedure
 
