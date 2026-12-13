@@ -61,8 +61,14 @@ def test_explore_view_uses_strict_raw_30m_player_hours_windows() -> None:
         "            between rca.anchor_date - 13 and rca.anchor_date\n"
         "    ) as bounds"
     ) in sql
+    assert "raw_ccu_window_samples as materialized (" in sql
     assert "left join fact_steam_ccu_30m as raw_ccu" in sql
     assert "raw_ccu.bucket_time between bounds.first_bucket and bounds.last_bucket" in sql
+    assert (
+        "left join raw_ccu_window_samples as raw_ccu\n"
+        "        on raw_ccu.canonical_game_id = ag.canonical_game_id\n"
+        "    group by ag.canonical_game_id\n"
+    ) in sql
     assert "raw_ccu.ccu::double precision * 0.5" in sql
     assert "between rca.anchor_date - 6 and rca.anchor_date" in sql
     assert "between rca.anchor_date - 13 and rca.anchor_date - 7" in sql
@@ -134,15 +140,12 @@ def db():
             );
             CREATE TABLE fact_steam_ccu_30m (
                 canonical_game_id BIGINT, bucket_time TIMESTAMPTZ, ccu INTEGER,
+                collected_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (canonical_game_id, bucket_time)
             );
             CREATE TABLE fact_steam_reviews_daily (
                 canonical_game_id BIGINT, snapshot_date DATE, total_reviews INTEGER,
                 total_positive INTEGER, total_negative INTEGER, positive_ratio DOUBLE
-            );
-            CREATE TABLE srv_game_latest_ccu (
-                canonical_game_id BIGINT, bucket_time TIMESTAMPTZ, latest_ccu INTEGER,
-                delta_ccu_day INTEGER, prev_day_same_bucket_ccu INTEGER
             );
             CREATE TABLE srv_game_latest_price (
                 canonical_game_id BIGINT, bucket_time TIMESTAMPTZ, region TEXT, currency_code TEXT,
@@ -154,6 +157,7 @@ def db():
             INSERT INTO tracked_game VALUES (1, TRUE, 1, ['steam']), (2, TRUE, 1, ['steam']),
                 (3, TRUE, 1, ['steam']), (4, FALSE, 1, ['steam']), (5, FALSE, 1, ['steam']);
         """)
+        conn.execute(VIEW_PATH.with_name("020_srv_game_latest_ccu.sql").read_text(encoding="utf-8"))
         conn.execute(VIEW_PATH.read_text(encoding="utf-8"))
         yield conn
 
@@ -172,11 +176,11 @@ def player_hours(db):
 
 def test_raw_anchor_requires_exactly_48_global_distinct_buckets(db) -> None:
     db.execute("""
-        INSERT INTO fact_steam_ccu_30m VALUES
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu) VALUES
             (1, TIMESTAMPTZ '1988-10-02 00:00:00+10', 4),
             (1, TIMESTAMPTZ '2000-01-01 00:00:00+09', 1000);
         -- This KST day lasted 25 hours. These are 49 aligned, distinct buckets.
-        INSERT INTO fact_steam_ccu_30m
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu)
         SELECT 1, TIMESTAMPTZ '1988-10-09 00:00:00+10' + n * INTERVAL '30 minutes', 1000
         FROM range(49) AS buckets(n);
     """)
@@ -189,7 +193,7 @@ def test_raw_anchor_requires_exactly_48_global_distinct_buckets(db) -> None:
     assert player_hours(db) == [(1, *missing), (2, *missing), (3, *missing)]
 
     db.execute("""
-        INSERT INTO fact_steam_ccu_30m
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu)
         SELECT game_id, TIMESTAMPTZ '1988-10-08 00:00:00+10' + n * INTERVAL '30 minutes', 10
         FROM range(48) AS buckets(n)
         CROSS JOIN (VALUES (4), (5)) AS games(game_id)
@@ -204,13 +208,13 @@ def test_raw_anchor_requires_exactly_48_global_distinct_buckets(db) -> None:
 
 def test_raw_windows_keep_kst_boundaries_and_strict_coverage(db) -> None:
     db.execute("""
-        INSERT INTO fact_steam_ccu_30m
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu)
         SELECT game_id, TIMESTAMPTZ '2026-01-01 00:00:00+09' + n * INTERVAL '30 minutes',
             CASE WHEN n < 336 THEN 2 ELSE 6 END
         FROM range(672) AS buckets(n)
         CROSS JOIN (VALUES (1), (2), (3)) AS games(game_id)
         WHERE (game_id != 2 OR n != 336) AND (game_id != 3 OR n != 335);
-        INSERT INTO fact_steam_ccu_30m VALUES
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu) VALUES
             (1, TIMESTAMPTZ '2025-12-31 23:30:00+09', 1000),
             (1, TIMESTAMPTZ '2026-01-15 00:00:00+09', 1000);
     """)
@@ -219,3 +223,45 @@ def test_raw_windows_keep_kst_boundaries_and_strict_coverage(db) -> None:
         (2, 1005.0, 335, 336, pytest.approx(335 / 336), None, None, None),
         (3, 1008.0, 336, 336, 1.0, 1008.0, None, None),
     ]
+
+
+def test_latest_ccu_lookup_is_correlated_by_game() -> None:
+    sql = " ".join(VIEW_PATH.read_text(encoding="utf-8").lower().split())
+    assert (
+        "left join lateral ( "
+        "select bucket_time, latest_ccu, prev_day_same_bucket_ccu, delta_ccu_day "
+        "from srv_game_latest_ccu as current_value "
+        "where current_value.canonical_game_id = ag.canonical_game_id "
+        "limit 1 ) as latest_ccu on true"
+    ) in sql
+
+
+def test_latest_ccu_keeps_active_games_and_exact_previous_bucket(db) -> None:
+    db.execute("""
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu) VALUES
+            (1, TIMESTAMPTZ '2026-01-01 12:00:00+09', 8),
+            (1, TIMESTAMPTZ '2026-01-01 12:30:00+09', 99),
+            (1, TIMESTAMPTZ '2026-01-02 12:00:00+09', 6),
+            (2, TIMESTAMPTZ '2026-01-02 12:30:00+09', 0),
+            (2, TIMESTAMPTZ '2026-01-03 12:30:00+09', 5),
+            (4, TIMESTAMPTZ '2026-01-04 12:30:00+09', 100);
+    """)
+
+    def latest():
+        return db.execute("""
+            SELECT canonical_game_id, (ccu_bucket_time AT TIME ZONE 'Asia/Seoul')::VARCHAR,
+                current_ccu, current_delta_ccu_abs, current_delta_ccu_pct, current_ccu_missing_flag
+            FROM srv_game_explore_period_metrics
+            ORDER BY canonical_game_id
+        """).fetchall()
+
+    assert latest() == [
+        (1, "2026-01-02 12:00:00", 6, -2, -25.0, False),
+        (2, "2026-01-03 12:30:00", 5, 5, None, False),
+        (3, None, None, None, None, True),
+    ]
+    db.execute("""
+        INSERT INTO fact_steam_ccu_30m (canonical_game_id, bucket_time, ccu) VALUES
+            (1, TIMESTAMPTZ '2026-01-03 12:30:00+09', 0);
+    """)
+    assert latest()[0] == (1, "2026-01-03 12:30:00", 0, None, None, True)

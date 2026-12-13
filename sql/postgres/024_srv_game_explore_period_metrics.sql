@@ -116,6 +116,19 @@ raw_ccu_anchor AS (
     SELECT MAX(bucket_date) AS anchor_date
     FROM raw_ccu_complete_dates
 ),
+-- Bound the fact scan before joining active games. The anchor is a single MAX row.
+raw_ccu_window_samples AS MATERIALIZED (
+    SELECT raw_ccu.canonical_game_id, raw_ccu.bucket_time, raw_ccu.ccu
+    FROM raw_ccu_anchor AS rca
+    CROSS JOIN LATERAL (
+        SELECT MIN(bucket_time) AS first_bucket, MAX(bucket_time) AS last_bucket
+        FROM raw_ccu_distinct_buckets
+        WHERE (bucket_time AT TIME ZONE 'Asia/Seoul')::DATE
+            BETWEEN rca.anchor_date - 13 AND rca.anchor_date
+    ) AS bounds
+    LEFT JOIN fact_steam_ccu_30m AS raw_ccu
+        ON raw_ccu.bucket_time BETWEEN bounds.first_bucket AND bounds.last_bucket
+),
 raw_ccu_window_rollups AS (
     SELECT
         ag.canonical_game_id,
@@ -137,16 +150,9 @@ raw_ccu_window_rollups AS (
         ) AS previous_observed_player_hours_7d
     FROM active_games AS ag
     CROSS JOIN raw_ccu_anchor AS rca
-    CROSS JOIN LATERAL (
-        SELECT MIN(bucket_time) AS first_bucket, MAX(bucket_time) AS last_bucket
-        FROM raw_ccu_distinct_buckets
-        WHERE (bucket_time AT TIME ZONE 'Asia/Seoul')::DATE
-            BETWEEN rca.anchor_date - 13 AND rca.anchor_date
-    ) AS bounds
-    LEFT JOIN fact_steam_ccu_30m AS raw_ccu
+    LEFT JOIN raw_ccu_window_samples AS raw_ccu
         ON raw_ccu.canonical_game_id = ag.canonical_game_id
-       AND raw_ccu.bucket_time BETWEEN bounds.first_bucket AND bounds.last_bucket
-    GROUP BY ag.canonical_game_id, rca.anchor_date
+    GROUP BY ag.canonical_game_id
 ),
 estimated_player_hours_metrics AS (
     SELECT
@@ -440,8 +446,13 @@ SELECT
     eph.estimated_player_hours_7d_expected_bucket_count,
     eph.estimated_player_hours_7d_coverage_ratio
 FROM active_games AS ag
-LEFT JOIN srv_game_latest_ccu AS latest_ccu
-    ON latest_ccu.canonical_game_id = ag.canonical_game_id
+-- The latest view already returns at most one row per game. Keep the lookup correlated.
+LEFT JOIN LATERAL (
+    SELECT bucket_time, latest_ccu, prev_day_same_bucket_ccu, delta_ccu_day
+    FROM srv_game_latest_ccu AS current_value
+    WHERE current_value.canonical_game_id = ag.canonical_game_id
+    LIMIT 1
+) AS latest_ccu ON TRUE
 LEFT JOIN ccu_period_metrics AS cpm
     ON cpm.canonical_game_id = ag.canonical_game_id
 LEFT JOIN estimated_player_hours_metrics AS eph
