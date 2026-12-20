@@ -1,20 +1,22 @@
 # Trusted Mapping Promotion Execution Contract
 
-**Status** · Draft / Local preparation. **Risk Level** · High. **Review Level** · Fresh-context (focused delta review), Pending. **Human Gate** · Required, Pending. **Pre-Gate Merge Allowed** · No. **Production execution** · Not authorized.
+**Status** · Production promotion completed (2026-12-20 KST). **Risk Level** · High. **Review Level** · Fresh-context (focused delta review). **Independent Review Status** · Passed. **Human Gate** · Required, Approved with conditions. **Pre-Gate Merge Allowed** · No. **Production execution** · Passed. **Post-commit verification** · Passed.
 
 ## Authority and scope
 
-이 계약은 기존 Human identity 승인을 받은 CHZZK–Steam category 160개를 `chzzk_category_game_mapping`에 한 번 insert하는 절차를 정의한다. 현재 범위는 Mac에서 계약과 private package 작성, disposable PostgreSQL 검증 및 WSL2 인계 준비까지다. WSL2 통합과 격리 검증은 별도 단계다. Production 접속과 실행에는 아래 review 및 Human Gate와 별도 explicit execution handoff가 필요하다. 이 작업은 schema, runtime, API, Web, scheduler, tracked universe 및 `Combined` formula를 변경하지 않는다. 기준 문서는 [Agent Workflow Runbook](../runbook/agent-workflow.md), [Category-To-Game Mapping Contract](category-to-game-mapping-contract.md), [Combined Source View Readiness Contract](combined-source-view-readiness-contract.md), [Data Governance](../data-governance.md)다.
+이 계약은 기존 Human identity 승인을 받은 CHZZK–Steam category 160개를 `chzzk_category_game_mapping`에 한 번 insert하는 절차를 정의한다. Mac 준비 단계는 계약과 private package 작성, disposable PostgreSQL 검증 및 WSL2 인계 준비까지였으며, WSL2 통합과 격리 검증은 별도 단계였다. Production 접속과 실행에는 아래 review 및 Human Gate와 별도 explicit execution handoff가 필요했다. 이 작업은 schema, runtime, API, Web, scheduler, tracked universe 및 `Combined` formula를 변경하지 않는다. 기준 문서는 [Agent Workflow Runbook](../runbook/agent-workflow.md), [Category-To-Game Mapping Contract](category-to-game-mapping-contract.md), [Combined Source View Readiness Contract](combined-source-view-readiness-contract.md), [Data Governance](../data-governance.md)다.
 
 2026-10-14 Human 결정은 Cloud → WSL2 cutover와 새 host 정상 동작 검증 전 신규 mapping 관련 production mutation을 제한했다. Human은 현재 writer authority, 이 제한의 적용 여부, 적용 시 exact batch 예외를 명시해야 한다. 기존 candidate read-only smoke와 `Combined` view 적용 승인은 각각 해당 작업 범위에 한정된다. [Runtime authority contract](cloud-runtime-authority-and-off-host-recovery-boundary.md#temporary-operational-authority-exception), [operator evidence](https://github.com/cbbsjj0314/picking-my-time-sink/pull/198#issuecomment-6405189159), [candidate smoke approval](https://github.com/cbbsjj0314/picking-my-time-sink/pull/196#issuecomment-6025903323)
 
 ## Fresh-context review and Human Gate
 
-**Package reference** · `PMTS-TMP-EXEC-04`. Private seal은 이 reference를 이 문서의 정확한 revision, 기존 승인 manifest, 승인 당시 overlap 근거, 일회성 promotion·recovery 절차, verification 코드 및 실행 parameter 규칙과 연결한다. Manifest 원본과 row-level approval provenance를 재사용한다. 실행 입력은 private seal과 실제 bytes를 대조하고 160개 고유 category, 157개 고유 target 및 필수 provenance를 확인한다. Identifier 정규화, 재분류, target 교체 및 subset 실행을 금지한다.
+**Package reference** · `PMTS-TMP-EXEC-04`. 검토·승인·실행된 계약은 [`df93c9b87763c3436d6100fd11c14ca35894e838`](https://github.com/cbbsjj0314/picking-my-time-sink/blob/df93c9b87763c3436d6100fd11c14ca35894e838/docs/decisions/trusted-mapping-promotion-execution-contract.md)이다. Private seal과 당시 실행 근거는 이 정확한 revision에 계속 연결된다. Private seal은 package reference와 해당 revision, 기존 승인 manifest, 승인 당시 overlap 근거, 일회성 promotion·recovery 절차, verification 코드 및 실행 parameter 규칙을 연결한다. Manifest 원본과 row-level approval provenance를 재사용한다. 실행 입력은 private seal과 실제 bytes를 대조하고 160개 고유 category, 157개 고유 target 및 필수 provenance를 확인한다. Identifier 정규화, 재분류, target 교체 및 subset 실행을 금지한다.
+
+해당 revision의 focused Fresh-context review는 `Passed`였다. Human Gate는 승인된 execution window와 별도 explicit execution handoff 등 게시된 조건을 충족하는 일회성 exact-batch promotion만 승인했다. 당시 review 범위는 위 실행 revision과 package에 한정된다. [Fresh-context Review Evidence](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7858268293), [Human Gate](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7868668544)
 
 Fresh-context review와 Human Gate는 같은 package reference와 contract revision을 지목하고 private seal을 각각 확인한다. Human Gate에서 확정되는 실행 입력은 검토된 parameter 규칙에 따라 별도 private record로 기록하고 해당 bytes의 SHA-256을 승인 근거에 연결한다. 실행 시 independent review 및 Human Gate 기록의 reference, 실제 입력과 digest를 확인한다. Package bytes, contract revision 또는 parameter 규칙의 material change에는 새 package reference와 재검토 및 재승인이 필요하다. 검토된 규칙 내에서 이미 확정된 값이 바뀌면 해당 Human Gate 승인을 갱신한다. 변경으로 검토한 의미나 영향 범위가 달라지면 재검토도 필요하다.
 
-| Human이 확정할 항목 | Pending 결정 |
+| Human Gate 검토 항목 | 당시 결정 기준 |
 | --- | --- |
 | 운영 권한 | 2026-10-14 제한 해석 또는 exact batch 예외, authoritative writer/DB/schema/role, 실행 window, mapping writer 및 관련 DDL 작업 배제, explicit execution handoff |
 | Batch와 제품 영향 | 기존에 확인된 batch 내부 및 pre-existing trusted mapping과의 many-to-one 관계, tracking 상태와 독립적인 identity 정책, `Combined` 영향 |
@@ -22,7 +24,13 @@ Fresh-context review와 Human Gate는 같은 package reference와 contract revis
 
 기존 [Human identity attestation](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7615713050)의 `source_kind = 'human_identity_review'`, `reviewed_by = 'local_operator'`, `reviewed_at = 2026-12-11T09:13:21Z`를 유지한다. 새 실행 승인의 게시 시각으로 대체하지 않는다. `PMTS-TMP-EXEC-02`의 [독립 검토](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7620539447)와 [만료된 실행 승인](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7622177120)은 과거 근거로만 보존한다. `PMTS-TMP-EXEC-03`은 [독립 검토](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7769031100)와 [조건부 승인](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7771753861) 후 read-only baseline에서 중단했다. Promotion은 없었고 해당 Human Gate는 만료됐다.
 
-Human은 runbook에 따라 같은 Draft PR에 Human Gate를 직접 comment 또는 review로 게시한다. Fresh-context review는 별도 read-only context에서 lock과 transaction, input binding, 검증 및 recovery evidence, privacy와 `Combined` 영향을 검토한다. Blocking finding을 해결하고 runbook의 human-authored evidence로 `Passed`를 확인한다. `PMTS-TMP-EXEC-04`의 focused Fresh-context review에는 transaction 초기화와 검증, seal, WSL2 격리 검증 근거 및 실행에 관여하는 모든 operator helper와 그 무결성 검사를 포함한다. 검토한 helper와 staging 및 실행에 쓰는 파일의 byte 일치를 독립적으로 확인한다. 새 Human Gate와 별도 explicit execution handoff가 필요하다. 이 batch에는 pre-gate merge 허용 근거가 없다. Public evidence는 package reference, 식별 가능한 contract revision, sanitized aggregate, 승인 범위와 최종 상태로 제한한다. Exact digest, private 경로, SQL, manifest, row-level provenance와 before/after image 및 receipt는 private으로 관리한다. 자격 증명은 package 및 receipt에 저장하지 않는다.
+Human은 runbook에 따라 같은 Draft PR에 Human Gate를 직접 comment 또는 review로 게시한다. Fresh-context review는 별도 read-only context에서 lock과 transaction, input binding, 검증 및 recovery evidence, privacy와 `Combined` 영향을 검토한다. Blocking finding을 해결하고 runbook의 human-authored evidence로 `Passed`를 확인한다. `PMTS-TMP-EXEC-04`의 focused Fresh-context review에는 transaction 초기화와 검증, seal, WSL2 격리 검증 근거 및 실행에 관여하는 모든 operator helper와 그 무결성 검사를 포함한다. 검토한 helper와 staging 및 실행에 쓰는 파일의 byte 일치를 독립적으로 확인한다. 이 batch의 실행에는 새 Human Gate와 별도 explicit execution handoff가 필요했으며, pre-gate merge는 허용되지 않았다. Public evidence는 package reference, 식별 가능한 contract revision, sanitized aggregate, 승인 범위와 최종 상태로 제한한다. Exact digest, private 경로, SQL, manifest, row-level provenance와 before/after image 및 receipt는 private으로 관리한다. 자격 증명은 package 및 receipt에 저장하지 않는다.
+
+## Production execution result
+
+2026-12-20 KST에 Human이 승인된 window 안에서 exact-batch promotion을 한 번 실행했다. 승인 category 160개와 canonical target 157개를 반영했고, 기존 trusted mapping을 보존했다. 최종 trusted mapping은 category 192개, target 187개였으며 production execution과 post-commit verification을 통과했다. Retry와 recovery는 수행하지 않았다. [Production Execution Evidence](https://github.com/cbbsjj0314/picking-my-time-sink/pull/202#issuecomment-7880609194)
+
+이 사후 문서 갱신은 완료된 실행을 기록한다. 봉인된 execution package를 변경하거나 새 실행 권한을 부여하지 않는다. 향후 recovery 또는 추가 production mutation에는 별도의 Human 승인이 필요하다.
 
 ## Serving prerequisites
 
