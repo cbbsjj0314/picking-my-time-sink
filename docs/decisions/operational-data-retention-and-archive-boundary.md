@@ -746,7 +746,7 @@ Archive creation/verification과 destructive prune을 첫 implementation slice�
 - R2 object deletion
 - legacy shared-object cleanup
 - first destructive PostgreSQL recovery rotation
-- R2 Free-tier를 넘어서는 paid usage
+- R2 Free-tier를 넘어서는 paid usage에는 Human Gate를 적용한다. 기존 Cloudflare R2 Standard의 사용량 기반 과금에 한해 [제한된 R2 비용 결정 예외](../runbook/agent-workflow.md#bounded-r2-cost-decisions)의 조건을 모두 충족하면 별도 GitHub Human Gate를 생략할 수 있다.
 - WAL/PITR/replication 같은 recovery topology 확대
 
 ## Revisit Triggers
