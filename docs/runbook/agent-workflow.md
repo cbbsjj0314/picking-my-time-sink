@@ -173,6 +173,26 @@ Gate scope 또는 pre-gate allowed work가 모호하거나, pre-gate merge permi
 
 Phase-scoped Human Gate에서 implementation PR merge는 implementation prerequisite를 사용할 수 있게 할 뿐이다. `implementation PR merged`는 `Human Gate approved`, whole-ticket acceptance 또는 ticket closure와 같지 않다. Human Gate가 `Pending`인 동안 gated live mutation/execution은 계속 금지되며, `Human Gate Required: Yes`인 ticket은 gated acceptance criteria를 포함한 모든 acceptance criteria가 충족될 때까지 `PASS / CLOSED`로 취급하지 않는다.
 
+### Human-executed read-only operations
+
+Human이 직접 수행하는 일상적인 read-only 상태, 용량, scheduler 점검에는 별도 GitHub Human Gate나 의무적인 durable decision record가 필요하지 않다.
+
+운영 판단을 위한 범위가 제한된 metadata-only inventory는 다음 조건을 모두 충족하면 Human의 명시적 결정에 따라 별도 GitHub Human Gate 없이 수행할 수 있다.
+
+- Human이 직접 실행하고 점검 범위는 metadata 조회로 한정한다. AI agent는 실행 지침을 준비하고 sanitized 결과만 분석하며 production/external access 권한을 부여받지 않는다.
+- 기존 credential 및 permission 요건을 준수한다. Production data, object, configuration, credential, permission, scheduler state를 변경하지 않는다.
+- Raw 운영 출력은 private으로 유지한다. 대상, 허용된 작업, 실행 범위, 주요 결과는 적절한 private decision 또는 evidence record에 남긴다.
+
+Backup payload 접근, 실제 recovery 검증 또는 dry-run, 별도 operational contract가 적용되거나 중대한 위험이 있는 작업에는 해당 권한 및 승인 요건을 적용한다.
+
+### Bounded R2 cost decisions
+
+기존 Cloudflare R2 Standard 서비스의 사용량 기반 과금은 Human이 특정 청구 기간의 계정 전체 R2 비용 상한을 USD 2 이하로 명시적으로 승인하고, 해당 청구 기간, 상한, 재평가 날짜를 private Human decision record에 남기며, 승인이 자동 갱신되지 않는 경우에 한해 별도 GitHub Human Gate가 필요하지 않다.
+
+USD 2는 이 절차의 적용 상한이다. 상시 지출 권한이나 provider가 강제하는 과금 한도로 해석하지 않는다. 이 범위를 벗어난 비용 결정에는 기존 Human Gate를 적용한다. 신규 유료 서비스, 구독 계약, storage class 변경, credential 변경 또는 production mutation에는 이 예외로 권한을 부여하지 않는다.
+
+두 예외는 위 조건에서 별도 GitHub Human Gate의 필요 여부만 정한다. 기존 contract나 ticket에 명시된 요건은 계속 적용하며 과거 승인 요건에도 소급하지 않는다. `Human Gate Required: Yes`인 작업에는 Human이 GitHub에 직접 게시한 기존 승인 근거 요건을 적용하며, private record로 이를 대체할 수 없다. Destructive operation, 첫 production recovery rotation, recurring rotation 및 scheduler activation, credential 및 permission 변경, AI agent의 production/external access에 대한 기존 요건을 계속 적용한다. A8 implementation이나 production execution에는 별도 권한이 필요하다.
+
 ## Check 규칙
 
 Code change에 대한 기본 repo-root local check는 다음과 같다.
