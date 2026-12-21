@@ -18,13 +18,14 @@ from recovery.rotation_inventory import (
     local_row,
     newest_local,
     observe,
+    observe_local,
     read_manifests,
     remote_groups,
     validate_inventory,
     verify_copy,
 )
 from recovery.rotation_once import output_budget
-from recovery.rotation_plan import validate_plan
+from recovery.rotation_plan import build_from_source, validate_plan
 from recovery.rotation_runtime import (
     HEX,
     ID,
@@ -148,7 +149,7 @@ class Journal:
         except (Exception, DeadlineExpired, KeyboardInterrupt):
             self.record(event="result", status="unknown", **record)
             raise
-        self.unknown = False
+        self.unknown = kind == "r2_delete"  # Acknowledgement still needs absence confirmation.
 
 
 def check_approval(value: dict) -> None:
@@ -161,6 +162,7 @@ def check_approval(value: dict) -> None:
         "writer_env",
         "plan_file",
         "plan_sha256",
+        "source",
         "approval",
         "attempt_id",
         "max_execution_seconds",
@@ -170,6 +172,7 @@ def check_approval(value: dict) -> None:
     validate_runtime(value["runtime"])
     pattern(value["attempt_id"], ID)
     pattern(value["plan_sha256"], HEX)
+    require(isinstance(value["source"], dict))
     integer(value["max_execution_seconds"], 1, 14400)
     for key in ("pins_file", "writer_env", "plan_file"):
         lexical(value[key])
@@ -259,6 +262,11 @@ def check_archive_target(archive_fd, name, record, limits, *, payloads=False):
 
 
 def delete_local(root, state, name, expected, limits, journal, deadline):
+    retained = {
+        "root": state["root"],
+        "completed": state["completed"],
+        "local": {key: row for key, row in state["local"].items() if key != name},
+    }
     with _directory(root) as root_fd:
         require(device_inode(root_fd) == state["root"])
         with child_directory(root_fd, "completed") as completed_fd:
@@ -268,6 +276,7 @@ def delete_local(root, state, name, expected, limits, journal, deadline):
                 files = expected["files"].copy()
 
                 def revalidate():
+                    require(observe_local(root, limits, removing=name) == retained)
                     check_local_names(root_fd, completed_fd, fd, name, expected, files)
 
                 for filename in sorted(files):
@@ -314,14 +323,19 @@ def delete_targets(
         "remote": observed["remote"].copy(),
     }
     groups = remote_groups(state["remote"], limits)
+
+    def revalidate():
+        runtime = value["runtime"]
+        trusted_path(root, runtime["uid"])
+        # Own remote deletions leave intermediate states that need exact comparison.
+        require(observe(root, reader, limits, normal=False) == state)
+        check_lock(plan["bindings"], runtime["uid"], lock_fd)
+        current_pins(value, plan["pins"])
+        schedule_window(runtime["schedule"], remaining(deadline))
+        check_rpo(newest_manifest)
+
     for name in plan["targets"]:
         require(journal.completed < plan["execution"]["max_deletions"])
-        schedule_window(value["runtime"]["schedule"], remaining(deadline))
-        check_lock(plan["bindings"], value["runtime"]["uid"], lock_fd)
-        current_pins(value, plan["pins"])
-        trusted_path(root, value["runtime"]["uid"])
-        require(observe(root, reader, limits, normal=normal) == state)
-        check_rpo(newest_manifest)
         if not normal:
             with _directory(Path(plan["source"]["archive_root"])) as archive_fd:
                 check_archive_target(archive_fd, name, plan["records"][name], limits)
@@ -333,25 +347,31 @@ def delete_targets(
                 kind="r2_delete",
                 generation=name,
                 name=key,
+                precondition=revalidate,
             )
-        for key in keys:
-            del state["remote"][key]
-        journal.unknown = True
-        try:
-            require(current_remote(reader, limits) == state["remote"])
-        except (Exception, DeadlineExpired, KeyboardInterrupt):
-            journal.record(event="remote_absence", generation=name, status="unconfirmed")
-            raise
+            confirm_remote_removal(reader, limits, state["remote"], key, name, journal)
         journal.record(event="remote_absence", generation=name, status="confirmed")
-        journal.unknown = False
         if normal:
-            current_pins(value, plan["pins"])
-            check_rpo(newest_manifest)
+            revalidate()
             delete_local(root, state, name, state["local"][name], limits, journal, deadline)
             del state["local"][name]
         journal.completed += 1
         journal.record(event="generation_completed", generation=name)
     require(observe(root, reader, limits, normal=normal) == state)
+
+
+def confirm_remote_removal(reader, limits, expected, key, generation, journal):
+    record = {"event": "remote_object_absence", "generation": generation, "name": key}
+    try:
+        observed = current_remote(reader, limits)
+        require(key not in observed)
+    except (Exception, DeadlineExpired, KeyboardInterrupt):
+        journal.record(status="unconfirmed", **record)
+        raise
+    journal.record(status="confirmed", **record)
+    journal.unknown = False
+    del expected[key]
+    require(observed == expected)
 
 
 @contextmanager
@@ -487,8 +507,23 @@ def run_execution(value: dict, *, make_client=None, deadline=None, watchdog=None
             require(canonical(plan) == payload)
             validate_plan(plan)
             require(plan["mode"] == value["mode"] and plan["bindings"] == bindings)
+            require(plan["source"] == value["source"])
             require(plan["limits"] == runtime["limits"])
             require(plan["execution"]["max_execution_seconds"] == value["max_execution_seconds"])
+            source = Path(plan["source"]["evidence_ref"])
+            reconstructed, _ = build_from_source(
+                plan["mode"],
+                source.parent if plan["mode"] == "normal" else source,
+                runtime["uid"],
+                output_budget(limits),
+                private_parent=parent,
+                expected_source=value["source"],
+                bindings=bindings,
+                pins=plan["pins"],
+                execution=plan["execution"],
+                targets=plan["targets"],
+            )
+            require(reconstructed == payload)
             root = Path(bindings["recovery_root"])
             writer_path = Path(value["writer_env"])
             for path in (root, parent, Path(runtime["code_root"]), Path(runtime["reader_env"])):

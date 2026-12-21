@@ -17,6 +17,7 @@ from recovery.rotation_dryrun import (
     VerificationEvidence,
 )
 from recovery.rotation_inventory import (
+    file_set,
     identity,
     validate_hashes,
     validate_inventory,
@@ -47,8 +48,9 @@ from recovery.rotation_runtime import (
     write_private,
 )
 
-PLAN = "postgres-recovery-deletion-plan/v1"
-LEGACY = "postgres-recovery-legacy-verification/v1"
+PLAN = "postgres-recovery-deletion-plan/v2"
+LEGACY = "postgres-recovery-legacy-verification/v2"
+CORRESPONDENCE = "postgres-recovery-legacy-correspondence/v1"
 COLLECTION = "postgres-recovery-rotation-collection/v1"
 
 
@@ -213,7 +215,7 @@ def build_normal_plan(
     input_json: bytes,
     report_json: bytes,
     evidence_json: bytes,
-    expected_evidence_sha256: str,
+    receipt_json: bytes,
     bindings: dict,
     pins: dict,
     execution: dict,
@@ -221,8 +223,9 @@ def build_normal_plan(
 ) -> tuple[bytes, str]:
     validate_bindings(bindings)
     pins = normalized_pins(pins)
-    pattern(expected_evidence_sha256, HEX)
-    require(digest(evidence_json) == expected_evidence_sha256)
+    receipt = decode(receipt_json)
+    fields_exact(receipt, "evidence_sha256")
+    require(digest(evidence_json) == receipt["evidence_sha256"])
     report, evidence, state, records = collection_evidence(
         (input_json, report_json, evidence_json), bindings, pins
     )
@@ -244,14 +247,50 @@ def build_normal_plan(
             "evidence_ref": evidence["evidence_ref"],
             "input_sha256": digest(input_json),
             "report_sha256": digest(report_json),
+            "receipt_sha256": digest(receipt_json),
             "evidence_sha256": digest(evidence_json),
         },
     )
 
 
+def validate_correspondence(record: dict) -> None:
+    fields_exact(
+        record,
+        "kind",
+        "r2_inventory_sha256",
+        "archive_inventory_sha256",
+        "matched",
+        "mismatched",
+        "r2_only",
+        "archive_only",
+    )
+    require(record["kind"] == CORRESPONDENCE and isinstance(record["matched"], dict))
+    for field in ("r2_inventory_sha256", "archive_inventory_sha256"):
+        pattern(record[field], HEX)
+    seen = set()
+    for field in ("mismatched", "r2_only", "archive_only"):
+        require(isinstance(record[field], list))
+    for names in (
+        record["matched"],
+        record["mismatched"],
+        record["r2_only"],
+        record["archive_only"],
+    ):
+        for name in names:
+            pattern(name, ID)
+            require(name not in seen)
+            seen.add(name)
+    for files in record["matched"].values():
+        require(isinstance(files, dict))
+        file_set(files)
+        for value in files.values():
+            integer(value, 1)
+
+
 def build_legacy_plan(
     *,
     evidence_json: bytes,
+    correspondence_json: bytes,
     bindings: dict,
     pins: dict,
     execution: dict,
@@ -269,6 +308,8 @@ def build_legacy_plan(
         "state",
         "verified",
         "excluded",
+        "evidence_ref",
+        "correspondence_ref",
         "correspondence_sha256",
     )
     require(evidence["kind"] == LEGACY and evidence["bindings"] == bindings)
@@ -276,7 +317,16 @@ def build_legacy_plan(
     current_pins = normalized_pins(pins)
     require(evidence["pins"] == current_pins)
     require(isinstance(evidence["verified"], dict) and isinstance(evidence["excluded"], list))
-    require(not set(evidence["verified"]) & set(evidence["excluded"]))
+    require(digest(correspondence_json) == evidence["correspondence_sha256"])
+    correspondence = decode(correspondence_json)
+    validate_correspondence(correspondence)
+    verified, excluded = evidence["verified"], evidence["excluded"]
+    require(len(excluded) == len(set(excluded)) and not set(verified).intersection(excluded))
+    require((set(verified) | set(excluded)) <= correspondence["matched"].keys())
+    for name, record in verified.items():
+        sizes = correspondence["matched"][name]
+        require(sizes == {key: row[3] for key, row in record["archive"]["files"].items()})
+        require(sizes == {key: row["size"] for key, row in record["remote"].items()})
     require(isinstance(targets, list))
     require(all(isinstance(name, str) and name in evidence["verified"] for name in targets))
     return finish_plan(
@@ -290,6 +340,8 @@ def build_legacy_plan(
         records={name: evidence["verified"][name] for name in targets},
         source={
             "kind": LEGACY,
+            "evidence_ref": evidence["evidence_ref"],
+            "correspondence_ref": evidence["correspondence_ref"],
             "evidence_sha256": digest(evidence_json),
             "correspondence_sha256": evidence["correspondence_sha256"],
             "archive_root": evidence["archive_root"],
@@ -368,6 +420,7 @@ def validate_plan(plan: dict) -> None:
             "evidence_ref",
             "input_sha256",
             "report_sha256",
+            "receipt_sha256",
             "evidence_sha256",
         )
         require(source["kind"] == COLLECTION)
@@ -375,7 +428,7 @@ def validate_plan(plan: dict) -> None:
         ref = lexical(source["evidence_ref"])
         require(ref.name == "evidence.json" and ref.parent.name == source["attempt"])
         separate(ref.parent, Path(plan["bindings"]["recovery_root"]))
-        for key in ("input_sha256", "report_sha256"):
+        for key in ("input_sha256", "report_sha256", "receipt_sha256"):
             pattern(source[key], HEX)
         for name, record in records.items():
             fields_exact(record, "hashes", "verification")
@@ -403,11 +456,23 @@ def validate_plan(plan: dict) -> None:
         require(newest not in targets)
     else:
         fields_exact(
-            source, "kind", "archive_root", "gate_ref", "evidence_sha256", "correspondence_sha256"
+            source,
+            "kind",
+            "archive_root",
+            "gate_ref",
+            "evidence_ref",
+            "evidence_sha256",
+            "correspondence_ref",
+            "correspondence_sha256",
         )
         require(source["kind"] == LEGACY)
         human_reference(source["gate_ref"])
         pattern(source["correspondence_sha256"], HEX)
+        evidence_ref = lexical(source["evidence_ref"])
+        correspondence_ref = lexical(source["correspondence_ref"])
+        require(evidence_ref.name == "verification.json" and evidence_ref != correspondence_ref)
+        for path in (evidence_ref, correspondence_ref):
+            separate(path, Path(plan["bindings"]["recovery_root"]))
         separate(lexical(source["archive_root"]), Path(plan["bindings"]["recovery_root"]))
         require(not set(targets) & set(local))
         for name, row in records.items():
@@ -444,6 +509,51 @@ def validate_plan(plan: dict) -> None:
             require(pin["manifest_sha256"] == records[name]["hashes"]["manifest.json"])
 
 
+def build_from_source(
+    mode: str,
+    source: Path,
+    uid: int,
+    maximum: int,
+    *,
+    private_parent: Path | None = None,
+    expected_source: dict | None = None,
+    **options,
+) -> tuple[bytes, str]:
+    root = Path(options["bindings"]["recovery_root"])
+
+    def read(path: Path, maximum: int, artifact: str) -> bytes:
+        separate(path, root)
+        if private_parent is not None:
+            require(path.is_relative_to(private_parent))
+        private_directory(path.parent, uid)
+        payload = private_file(path, uid, maximum)
+        if expected_source is not None:
+            require(digest(payload) == expected_source[f"{artifact}_sha256"])
+        return payload
+
+    if mode == "normal":
+        payloads = {
+            f"{name}_json": read(source / f"{name}.json", maximum, name)
+            for name in ("input", "report", "evidence")
+        }
+        evidence = decode(payloads["evidence_json"])
+        require(evidence["evidence_ref"] == str(source / "evidence.json"))
+        return build_normal_plan(
+            **options,
+            **payloads,
+            receipt_json=read(source / "receipt.json", 128, "receipt"),
+        )
+
+    require(mode == "legacy")
+    payload = read(source, maximum, "evidence")
+    evidence = decode(payload)
+    require(evidence["evidence_ref"] == str(source))
+    if expected_source is not None:
+        require(evidence["correspondence_ref"] == expected_source["correspondence_ref"])
+    correspondence = read(lexical(evidence["correspondence_ref"]), maximum, "correspondence")
+    return build_legacy_plan(**options, evidence_json=payload, correspondence_json=correspondence)
+
+
 def main(argv=None) -> int:
     try:
         require(not (sys.argv[1:] if argv is None else argv))
@@ -467,31 +577,13 @@ def main(argv=None) -> int:
         separate(output.parent, root)
         separate(source, root)
         options = {key: value[key] for key in ("bindings", "pins", "execution", "targets")}
-        if value["mode"] == "normal":
-            private_directory(source, uid)
-            payloads = {
-                filename.replace(".", "_"): private_file(
-                    source / filename, uid, value["max_input_bytes"]
-                )
-                for filename in ("input.json", "report.json", "evidence.json")
-            }
-            require(
-                decode(payloads["evidence_json"])["evidence_ref"] == str(source / "evidence.json")
-            )
-            receipt = decode(private_file(source / "receipt.json", uid, 128))
-            fields_exact(receipt, "evidence_sha256")
-            payload, sha256 = build_normal_plan(
-                **options,
-                **payloads,
-                expected_evidence_sha256=receipt["evidence_sha256"],
-            )
-        else:
-            require(value["mode"] == "legacy")
-            private_directory(source.parent, uid)
-            payload, sha256 = build_legacy_plan(
-                **options,
-                evidence_json=private_file(source, uid, value["max_input_bytes"]),
-            )
+        payload, sha256 = build_from_source(
+            value["mode"],
+            source,
+            uid,
+            value["max_input_bytes"],
+            **options,
+        )
         write_private(output, payload)
     except (Exception, DeadlineExpired, KeyboardInterrupt):
         print("plan_rejected")

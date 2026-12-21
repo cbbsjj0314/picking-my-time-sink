@@ -157,7 +157,7 @@ def current_remote(client, limits) -> dict:
     return objects
 
 
-def observe(root: Path, reader, limits, *, normal: bool) -> dict:
+def observe_local(root: Path, limits, *, removing: str | None = None) -> dict:
     with _directory(root) as root_fd:
         with child_directory(root_fd, "completed") as completed_fd:
             before = _identity(os.fstat(completed_fd))
@@ -165,6 +165,8 @@ def observe(root: Path, reader, limits, *, normal: bool) -> dict:
             local = {}
             for name in names:
                 pattern(name, ID)
+                if name == removing:
+                    continue  # The executor checks the partially unlinked generation via its fd.
                 with child_directory(completed_fd, name) as generation_fd:
                     row = local_row(generation_fd, limits)
                     require(
@@ -174,7 +176,6 @@ def observe(root: Path, reader, limits, *, normal: bool) -> dict:
                         )
                     )
                     local[name] = row
-            remote = current_remote(reader, limits)
             try:
                 with child_directory(root_fd, "staging") as staging_fd:
                     require(not _names(staging_fd, limits.max_local_entries))
@@ -185,12 +186,16 @@ def observe(root: Path, reader, limits, *, normal: bool) -> dict:
                 device_inode(completed_fd)
                 == list(_identity(os.stat("completed", dir_fd=root_fd, follow_symlinks=False))[:2])
             )
-            state = {
+            return {
                 "root": device_inode(root_fd),
                 "completed": device_inode(completed_fd),
                 "local": local,
-                "remote": remote,
             }
+
+
+def observe(root: Path, reader, limits, *, normal: bool) -> dict:
+    remote = current_remote(reader, limits)
+    state = {**observe_local(root, limits), "remote": remote}
     validate_inventory(state, limits, normal=normal)
     return state
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from recovery import rotation_plan as plan
 from recovery import rotation_runtime as runtime
 from recovery import rotation_wsl as wsl
 from recovery.rotation_collect import PREFIX, CollectionLimits
-from recovery.scheduled_backup import RecoveryRunLock
+from recovery.scheduled_backup import RecoveryRunLock, ScheduledBackupError
 from steam.ingest.s3_compat import S3CompatibleObjectStoreClient
 
 APPROVAL = "https://github.com/cbbsjj0314/picking-my-time-sink/pull/1#issuecomment-1"
@@ -205,9 +206,7 @@ def run_collection(env):
         "input_json": (attempt / "input.json").read_bytes(),
         "report_json": (attempt / "report.json").read_bytes(),
         "evidence_json": (attempt / "evidence.json").read_bytes(),
-        "expected_evidence_sha256": json.loads((attempt / "receipt.json").read_bytes())[
-            "evidence_sha256"
-        ],
+        "receipt_json": (attempt / "receipt.json").read_bytes(),
     }
 
 
@@ -251,6 +250,7 @@ def execution_input(env, frozen, *, mode="normal"):
             "mode": mode,
             "plan_file": str(plan_path),
             "plan_sha256": sha256,
+            "source": json.loads(payload)["source"],
             "pins_file": str(env["pins"]),
             "writer_env": str(env["writer"]),
             "attempt_id": "execution",
@@ -471,7 +471,9 @@ def test_normal_plan_rejects_unbound_or_inconsistent_artifacts(env, collected, c
         evidence = json.loads(artifacts["evidence_json"])
         evidence["report_sha256"] = runtime.digest(artifacts["report_json"])
         artifacts["evidence_json"] = runtime.canonical(evidence)
-        artifacts["expected_evidence_sha256"] = runtime.digest(artifacts["evidence_json"])
+        artifacts["receipt_json"] = runtime.canonical(
+            {"evidence_sha256": runtime.digest(artifacts["evidence_json"])}
+        )
     elif case == "unauthorized":
         targets = ["sample-11"]
     elif case == "pins":
@@ -493,12 +495,11 @@ def test_plan_rejects_an_actually_blocked_collection(env):
     attempt = env["parent"] / "collection"
     artifacts = {
         name: (attempt / name.replace("_", ".")).read_bytes()
-        for name in ("input_json", "report_json", "evidence_json")
+        for name in ("input_json", "report_json", "evidence_json", "receipt_json")
     }
     with pytest.raises(ValueError):
         plan.build_normal_plan(
             **artifacts,
-            expected_evidence_sha256=runtime.digest(artifacts["evidence_json"]),
             bindings=env["bindings"],
             pins=PINS,
             execution=EXECUTION,
@@ -678,7 +679,7 @@ def test_executor_uncertain_remote_outcome_keeps_local_generation(env, collected
     else:
         code, events = execute_and_journal(env, value)
     assert code == 3
-    assert len(transport.deletes) == (3 if case in {"remaining", "incomplete"} else 1)
+    assert len(transport.deletes) == 1
     assert (env["root"] / "completed" / first / "manifest.json").exists()
     assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
     assert events[-1]["status"] == "execution_unknown_no_retry"
@@ -762,6 +763,7 @@ def build_legacy(env, *, max_new_generations=0):
     evidence = env["parent"] / "legacy-check" / "verification.json"
     return plan.build_legacy_plan(
         evidence_json=evidence.read_bytes(),
+        correspondence_json=(env["parent"] / "correspondence.json").read_bytes(),
         bindings=env["bindings"],
         pins=PINS,
         execution=EXECUTION | {"max_new_generations": max_new_generations},
@@ -1073,3 +1075,313 @@ def test_local_file_replacement_after_intent_preserves_unexpected_entry(
     assert any(
         event.get("action") == "unlink" and event.get("status") == "not_sent" for event in events
     )
+
+
+@pytest.mark.parametrize("mode", ["normal", "legacy"])
+@pytest.mark.parametrize("drift", ["replaced_remote", "new_remote", "retained_local"])
+def test_per_request_inventory_revalidation_stops_on_drift(env, monkeypatch, request, mode, drift):
+    if mode == "normal":
+        collected = request.getfixturevalue("collected")
+        frozen = make_plan(env, collected)
+        retained = "sample-11"
+    else:
+        config, _ = request.getfixturevalue("legacy_input")
+        assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+        frozen = build_legacy(env)
+        retained = "retained"
+    value = execution_input(env, frozen, mode=mode)
+    first = json.loads(frozen[0])["targets"][0]
+    transport = env["transport"]
+    keys = sorted(key for key in transport.objects if key.startswith(f"{PREFIX}{first}/"))
+    record = execute.Journal.record
+
+    def change_after_confirmation(journal, **event):
+        record(journal, **event)
+        if event.get("name") != keys[0] or event["event"] != "remote_object_absence":
+            return
+        if drift == "replaced_remote":
+            transport.objects[keys[1]] = b"!" * len(transport.objects[keys[1]])
+        elif drift == "new_remote":
+            for filename in ("manifest.json", "appdb.dump", "appdb.dump.sha256"):
+                transport.objects[f"{PREFIX}intruder/{filename}"] = transport.objects[
+                    f"{PREFIX}{retained}/{filename}"
+                ]
+        else:
+            path = env["root"] / "completed" / retained / "appdb.dump"
+            path.write_bytes(b"!" * path.stat().st_size)
+
+    monkeypatch.setattr(execute.Journal, "record", change_after_confirmation)
+    status, events = execute_and_journal(env, value)
+    assert status == 2
+    assert transport.deletes == keys[:1]
+    assert [(event["event"], event.get("status")) for event in events] == [
+        ("start", None),
+        ("intent", None),
+        ("result", "acknowledged"),
+        ("remote_object_absence", "confirmed"),
+        ("intent", None),
+        ("result", "not_sent"),
+        ("finish", "execution_partial"),
+    ]
+    if mode == "normal":
+        assert (env["root"] / "completed" / first / "manifest.json").is_file()
+
+
+def test_retained_local_drift_after_remote_absence_blocks_local_unlink(env, collected, monkeypatch):
+    value = execution_input(env, make_plan(env, collected))
+    record = execute.Journal.record
+
+    def change_after_absence(journal, **event):
+        record(journal, **event)
+        if event["event"] == "remote_absence":
+            path = env["root"] / "completed" / "sample-11" / "appdb.dump"
+            path.write_bytes(b"!" * path.stat().st_size)
+
+    monkeypatch.setattr(execute.Journal, "record", change_after_absence)
+    status, events = execute_and_journal(env, value)
+    assert status == 2
+    assert len(env["transport"].deletes) == 3
+    assert (env["root"] / "completed" / collected[1][0] / "manifest.json").is_file()
+    assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+
+
+@pytest.mark.parametrize("mode", ["normal", "legacy"])
+def test_confirmed_intermediate_deletions_are_executable(env, request, mode):
+    if mode == "normal":
+        frozen = make_plan(env, request.getfixturevalue("collected"))
+    else:
+        config, archive = request.getfixturevalue("legacy_input")
+        assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+        frozen = build_legacy(env)
+        before = {path: path.read_bytes() for path in archive.iterdir()}
+    value = execution_input(env, frozen, mode=mode)
+    status, events = execute_and_journal(env, value)
+    assert status == 0
+    confirmations = [
+        event["name"]
+        for event in events
+        if event["event"] == "remote_object_absence" and event["status"] == "confirmed"
+    ]
+    assert confirmations == env["transport"].deletes
+    assert len(confirmations) == len(json.loads(frozen[0])["targets"]) * 3
+    if mode == "legacy":
+        assert before == {path: path.read_bytes() for path in archive.iterdir()}
+        assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+
+
+def test_executor_reconstructs_advisory_candidates_from_original_evidence(env, collected):
+    original, _ = make_plan(env, collected)
+    forged = json.loads(original)
+    keep = "sample-10"
+    report = json.loads(collected[0]["report_json"])
+    row = next(row for row in report["generations"] if row["generation_id"] == keep)
+    assert "keep_recent" in row["classifications"]
+    forged["targets"] = [keep]
+    forged["retained"] = sorted(forged["records"].keys() - {keep})
+    plan.validate_plan(forged)
+    payload = runtime.canonical(forged)
+    value = execution_input(env, (payload, runtime.digest(payload)))
+    env["transport"].calls.clear()
+    status, events = execute_and_journal(env, value)
+    assert (status, events) == (1, [])
+    assert env["transport"].deletes == [] and env["transport"].calls == []
+
+
+def test_executor_rejects_replaced_collection_receipt(env, collected):
+    value = execution_input(env, make_plan(env, collected))
+    receipt = env["parent"] / "collection" / "receipt.json"
+    receipt.write_bytes(receipt.read_bytes() + b"\n")
+    status, events = execute_and_journal(env, value)
+    assert (status, events) == (1, [])
+    assert env["transport"].deletes == []
+
+
+@pytest.mark.parametrize("case", ["replaced", "inconsistent"])
+def test_executor_rejects_unbound_legacy_verification_evidence(env, legacy_input, case):
+    config, _ = legacy_input
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    frozen = build_legacy(env)
+    record_path = env["parent"] / "legacy-check" / "verification.json"
+    if case == "replaced":
+        record_path.write_bytes(record_path.read_bytes() + b"\n")
+    else:
+        correspondence_path = Path(config["correspondence"])
+        correspondence = json.loads(correspondence_path.read_bytes())
+        correspondence["matched"]["legacy"]["appdb.dump"] += 1
+        correspondence_payload = runtime.canonical(correspondence)
+        correspondence_path.write_bytes(correspondence_payload)
+        record = json.loads(record_path.read_bytes())
+        record["correspondence_sha256"] = runtime.digest(correspondence_payload)
+        record_payload = runtime.canonical(record)
+        record_path.write_bytes(record_payload)
+        submitted = json.loads(frozen[0])
+        submitted["source"]["evidence_sha256"] = runtime.digest(record_payload)
+        submitted["source"]["correspondence_sha256"] = runtime.digest(correspondence_payload)
+        payload = runtime.canonical(submitted)
+        frozen = (payload, runtime.digest(payload))
+    value = execution_input(env, frozen, mode="legacy")
+    env["transport"].calls.clear()
+    status, events = execute_and_journal(env, value)
+    assert (status, events) == (1, [])
+    assert env["transport"].deletes == [] and env["transport"].calls == []
+
+
+def test_legacy_capacity_counts_captures_beyond_local_entry_limit(env, legacy_input, monkeypatch):
+    from types import SimpleNamespace
+
+    config, archive = legacy_input
+    paths = [archive]
+    for index in range(3):
+        paths.append(
+            add_generation(env, f"archived-{index}", timedelta(days=2), root=archive.parent.parent)
+        )
+    payload = normalized_inventory(paths)
+    correspondence = legacy.compare_inventories(payload, payload)
+    private(Path(config["correspondence"]), runtime.canonical(correspondence))
+    config["targets"] = [path.name for path in paths]
+    config["runtime"]["limits"]["max_local_entries"] = 3
+    limits = runtime.limits_from(config["runtime"]["limits"])
+    _, nodes = runtime.capacity_required(limits, 4096)
+    capacity = SimpleNamespace(f_frsize=4096, f_bavail=10**9, f_favail=nodes + 1)
+    monkeypatch.setattr(os, "fstatvfs", lambda fd: capacity)
+    with pytest.raises(ValueError):
+        legacy.verify_legacy(config, make_client=env["client"])
+    assert not (env["parent"] / config["attempt_id"]).exists()
+    assert not env["transport"].calls
+    capacity.f_favail += 4
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (4, 0)
+
+
+@pytest.mark.parametrize(
+    "encoding", ["utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be"]
+)
+def test_read_stdin_rejects_non_utf8_json(encoding, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO('{"a":1}'.encode(encoding))))
+    with pytest.raises(ValueError):
+        runtime.read_stdin()
+
+
+@pytest.mark.parametrize("stop", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGKILL])
+def test_supervisor_termination_stops_lock_held_worker(tmp_path, stop):
+    import select
+
+    program = textwrap.dedent("""
+        import os
+        import sys
+        import time
+        from pathlib import Path
+        from recovery.rotation_execute import Journal, watched_lock
+        from recovery.rotation_runtime import supervise
+
+        lock = Path(sys.argv[1])
+
+        def dispatch():
+            print(os.getpid(), flush=True)
+            time.sleep(20)
+            lock.with_name("unexpected-continuation").touch()
+
+        def work(deadline, watchdog):
+            with watched_lock(lock, deadline, deadline, watchdog):
+                with Journal(lock.parent / "attempt") as j:
+                    j.action(dispatch, deadline=deadline, kind="r2_delete",
+                             generation="synthetic", name="synthetic-key")
+            return 0
+
+        raise SystemExit(supervise(15, work, unknown=3))
+    """)
+    lock = tmp_path / "lock"
+    with subprocess.Popen(
+        [sys.executable, "-c", program, str(lock)],
+        cwd=Path(__file__).resolve().parents[2],
+        stdout=subprocess.PIPE,
+    ) as process:
+        try:
+            assert select.select([process.stdout], [], [], 5)[0]
+            worker = int(process.stdout.readline())
+            process.send_signal(stop)
+            assert process.wait(timeout=5) == (-signal.SIGKILL if stop == signal.SIGKILL else 3)
+            end = time.monotonic() + 3
+            while True:
+                try:
+                    with RecoveryRunLock(lock):
+                        break
+                except ScheduledBackupError:
+                    assert time.monotonic() < end
+                    time.sleep(0.01)
+            if stop != signal.SIGKILL:
+                assert not Path(f"/proc/{worker}").exists()
+            records = [
+                json.loads(line)
+                for line in (tmp_path / "attempt" / "journal.jsonl").read_text().splitlines()
+            ]
+            assert [record["event"] for record in records] == ["intent"]
+            assert not (tmp_path / "unexpected-continuation").exists()
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+@pytest.mark.parametrize(
+    "case", ["sigchld_ignored", "monitoring_failure", "reaping_failure", "parent_mismatch"]
+)
+def test_supervisor_reports_unknown_when_status_or_reaping_is_uncertain(tmp_path, case):
+    program = textwrap.dedent("""
+        import os
+        import signal
+        import sys
+        import time
+        from pathlib import Path
+        from recovery.rotation_execute import watched_lock
+        from recovery import rotation_runtime as runtime
+
+        case, lockfile = sys.argv[1:]
+        lock = Path(lockfile)
+        marker = lock.with_name("worker-started")
+        if case == "sigchld_ignored":
+            signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        elif case == "parent_mismatch":
+            os.getppid = lambda: 0
+        elif case == "monitoring_failure":
+            def fail_monitoring(*_):
+                deadline = time.monotonic() + 4
+                while not marker.exists():
+                    time.sleep(min(0.01, runtime.remaining(deadline)))
+                raise OSError("synthetic monitoring failure")
+
+            runtime.worker_result = fail_monitoring
+        else:
+            waitpid = os.waitpid
+            def fail_once(pid, options):
+                os.waitpid = waitpid
+                raise OSError("synthetic reaping failure")
+
+            os.waitpid = fail_once
+
+        def work(deadline, watchdog):
+            assert signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+            with watched_lock(lock, deadline, deadline, watchdog):
+                marker.write_text(str(os.getpid()))
+                if case == "monitoring_failure":
+                    time.sleep(20)
+            return 0
+
+        code = runtime.supervise(10, work, unknown=3)
+        if case == "parent_mismatch":
+            assert not marker.exists()
+            raise SystemExit(code)
+        worker = int(marker.read_text())
+        assert not Path(f"/proc/{worker}").exists()
+        from recovery.scheduled_backup import RecoveryRunLock
+        with RecoveryRunLock(lock):
+            pass
+        raise SystemExit(code)
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", program, case, str(tmp_path / "lock")],
+        cwd=Path(__file__).resolve().parents[2],
+        timeout=8,
+    )
+    assert result.returncode == (0 if case == "sigchld_ignored" else 3)

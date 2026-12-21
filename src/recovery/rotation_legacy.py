@@ -20,9 +20,8 @@ from recovery.rotation_inventory import (
     verify_copy,
 )
 from recovery.rotation_once import output_budget
-from recovery.rotation_plan import LEGACY
+from recovery.rotation_plan import CORRESPONDENCE, LEGACY, validate_correspondence
 from recovery.rotation_runtime import (
-    HEX,
     ID,
     DeadlineExpired,
     canonical,
@@ -53,8 +52,6 @@ from recovery.rotation_runtime import (
     validate_runtime,
     write_private,
 )
-
-CORRESPONDENCE = "postgres-recovery-legacy-correspondence/v1"
 
 
 def inventory_rows(payload: bytes) -> dict:
@@ -92,39 +89,6 @@ def compare_inventories(r2_inventory: bytes, archive_inventory: bytes) -> dict:
         "r2_only": sorted(remote.keys() - archive.keys()),
         "archive_only": sorted(archive.keys() - remote.keys()),
     }
-
-
-def validate_correspondence(record: dict) -> None:
-    fields_exact(
-        record,
-        "kind",
-        "r2_inventory_sha256",
-        "archive_inventory_sha256",
-        "matched",
-        "mismatched",
-        "r2_only",
-        "archive_only",
-    )
-    require(record["kind"] == CORRESPONDENCE and isinstance(record["matched"], dict))
-    for field in ("r2_inventory_sha256", "archive_inventory_sha256"):
-        pattern(record[field], HEX)
-    seen = set()
-    for names in (
-        record["matched"],
-        record["mismatched"],
-        record["r2_only"],
-        record["archive_only"],
-    ):
-        require(isinstance(names, dict | list))
-        for name in names:
-            pattern(name, ID)
-            require(name not in seen)
-            seen.add(name)
-    for files in record["matched"].values():
-        require(isinstance(files, dict))
-        file_set(files)
-        for value in files.values():
-            integer(value, 1)
 
 
 def verify_legacy(value: dict, *, make_client=None, deadline=None) -> tuple[int, int]:
@@ -174,7 +138,7 @@ def verify_legacy(value: dict, *, make_client=None, deadline=None) -> tuple[int,
             <= limits.max_local_bytes
         )
         config = credentials(Path(runtime["reader_env"]), runtime["uid"], bindings["target"])
-        check_capacity(parent, limits)
+        check_capacity(parent, limits, capture_count=len(targets))
         schedule_window(runtime["schedule"], remaining(deadline))
         reader = (make_client or client_for)(config, runtime, deadline)
         state = observe(root, reader, limits, normal=False)
@@ -205,6 +169,8 @@ def verify_legacy(value: dict, *, make_client=None, deadline=None) -> tuple[int,
             "state": state,
             "verified": accepted,
             "excluded": excluded,
+            "evidence_ref": str(attempt / "verification.json"),
+            "correspondence_ref": str(corr_path),
             "correspondence_sha256": digest(payload),
         }
         output = canonical(record)
@@ -267,16 +233,17 @@ def main(argv=None) -> int:
         else:
 
             def work(deadline, _watchdog):
-                verified, excluded = verify_legacy(value, deadline=deadline)
-                print(
-                    f"legacy_verification_recorded verified={verified} excluded={excluded}",
-                    flush=True,
-                )
+                _, excluded = verify_legacy(value, deadline=deadline)
                 return int(excluded != 0)
 
             code = supervise(value["max_execution_seconds"], work, unknown=2)
-            if code == 2:
-                print("legacy_attempt_failed_or_unknown_no_retry")
+            print(
+                {
+                    0: "legacy_verification_recorded",
+                    1: "legacy_verification_recorded_with_exclusions",
+                    2: "legacy_attempt_failed_or_unknown_no_retry",
+                }[code]
+            )
             return code
     except (Exception, DeadlineExpired, KeyboardInterrupt):
         print("legacy_attempt_failed_or_unknown_no_retry")

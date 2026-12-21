@@ -257,7 +257,7 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
   -m "$A8_MODULE" < "<approved-private-execution-input>"
 ```
 
-Module은 command-line argument 없이 UTF-8 JSON object 한 개를 stdin으로 받는다. Stdin 상한은 64 KiB다. Unknown field, duplicate JSON key, invalid type 및 unsupported mode는 차단한다. 모든 path는 absolute lexical path로 전달한다. 입력 원본, archive 대응, snapshot, plan, journal 및 generation-specific output은 private으로 보관한다.
+Module은 command-line argument 없이 strict UTF-8 JSON object 한 개를 stdin으로 받는다. Stdin 상한은 64 KiB다. UTF-16/32, unknown field, duplicate JSON key, invalid type 및 unsupported mode는 차단한다. 모든 path는 absolute lexical path로 전달한다. 입력 원본, archive 대응, snapshot, plan, journal 및 generation-specific output은 private으로 보관한다.
 
 공통 `bindings`와 `runtime` 구조는 다음과 같다.
 
@@ -288,6 +288,8 @@ Region은 `auto`를 사용한다. 운영자는 provider-enforced reader 범위�
 
 운영자는 실행 직전에 실제 Windows scheduler의 fixed UTC slots, catch-up/restart 가능성, 현재 backup 진행 상태와 충분한 guard를 확인한다. 승인 입력에 이 확인의 유효기간을 남긴다. A8은 slot 및 유효기간에 대해 전체 승인 deadline과 guard를 검사한다. D는 lock 없이 관찰하므로 collection 중 inventory가 바뀌면 advisory 근거가 무효가 된다. Transport는 request별 deadline을 적용하고 one-shot supervisor가 전체 deadline을 적용한다. 기본 S3 transport는 기존 호출에서 계속 사용한다.
 
+Supervisor는 fork 전에 `SIGCHLD`를 default로 복원한다. Linux worker는 parent가 종료되면 `SIGKILL`을 받도록 설정한 뒤 parent PID를 다시 확인한다. Supervisor는 `SIGTERM`, `SIGINT`, `SIGHUP`에서 worker를 종료하고 회수를 확인한다. 정상 종료와 유효한 결과를 모두 확인해야 완료로 보고한다. Fork 이후 monitoring 또는 회수 상태가 불명확하면 해당 tool의 unknown 상태로 보고한다.
+
 ### Gate L1 — PARTIAL 정상화와 legacy verification
 
 `recovery.rotation_legacy`의 `offline` mode는 `mode`, `r2_inventory`, `archive_inventory`, `output`, `max_input_bytes`를 받는다. 승인 문서는 원본 inventory의 schema를 확정하지 않는다. 운영자는 보존한 R2 export와 archive inventory에서 다음 normalized JSON을 private으로 준비하고 원본과 대조한다.
@@ -317,7 +319,7 @@ python -m recovery.r2_activation publish "<approved-completed-generation>"
 
 `publish`는 기존 `publish_verified_generation()`에 위임한다. Conditional create 및 reconciliation으로 동일한 기존 dump를 보존하고 승인된 누락 artifacts를 publish한다. A2 PASS 뒤에만 정상화로 기록하고 legacy verification을 시작한다. Conflict, failure 또는 unknown result가 있으면 중단하고 별도 Human 결정을 받는다.
 
-`recovery.rotation_legacy`의 `l1` mode는 `mode`, `gate_ref`, `bindings`, `runtime`, `pins`, `archive_root`, `attempt_id`, `max_execution_seconds`, `correspondence`, `targets`를 받는다. `correspondence`는 위 record의 private path이고 `targets`는 matched ID 배열이다. 원본은 `archive_root/<generation-id>/`의 exact three-file set으로 읽는다. 기존 `verify_generation()`은 private copy에서 실행하고 `verify_remote_generation()`은 reader를 사용한다. Verification 전후 archive identity 및 정상화 이후의 current inventory를 대조한다. `verification.json`은 양쪽 PASS인 generation만 exact archive fingerprint/hash와 R2 metadata에 bind한다. 실패한 entry나 ambiguous snapshot은 해당 실행의 legacy deletion 근거로 사용하지 않는다. Archive 원본에는 write하지 않는다.
+`recovery.rotation_legacy`의 `l1` mode는 `mode`, `gate_ref`, `bindings`, `runtime`, `pins`, `archive_root`, `attempt_id`, `max_execution_seconds`, `correspondence`, `targets`를 받는다. `correspondence`는 위 record의 private path이고 `targets`는 matched ID 배열이다. Storage preflight는 전체 선택 대상마다 capture directory 하나와 파일 세 개의 inode를 반영한다. 원본은 `archive_root/<generation-id>/`의 exact three-file set으로 읽는다. 기존 `verify_generation()`은 private copy에서 실행하고 `verify_remote_generation()`은 reader를 사용한다. Verification 전후 archive identity 및 정상화 이후의 current inventory를 대조한다. `verification.json`은 양쪽 PASS인 generation의 exact archive fingerprint/hash, R2 metadata, 원본 correspondence path와 digest를 bind한다. 실패한 entry나 ambiguous snapshot은 해당 실행의 legacy deletion 근거로 사용하지 않는다. Archive 원본에는 write하지 않는다.
 
 정상화 이후에 작성한 `verification.json`으로 Gate L2 승인을 받을 legacy deletion plan을 만든다. Plan에 고정된 기존 generation의 `PARTIAL` 정상화는 허용된 append-only 변경에 포함되지 않는다. L2 결과를 확인한 뒤에도 unresolved `R2_ONLY` 또는 `PARTIAL`이 남아 있으면 Gate D로 진행하지 않는다.
 
@@ -327,16 +329,19 @@ python -m recovery.r2_activation publish "<approved-completed-generation>"
 
 `recovery.rotation_plan`은 `mode` (`normal` 또는 `legacy`), `bindings`, `pins`, `execution`, `targets`, `source`, `output`, `max_input_bytes`를 받는다. `targets`는 승인에 올릴 exact ID 배열이다. Normal `source`는 Gate D attempt directory이고 legacy `source`는 Gate L1에서 생성한 private `verification.json`이다. `execution`은 `max_deletions`, `max_execution_seconds`, `max_lock_seconds`, `max_new_generations`를 고정한다. 두 mode 모두 `max_new_generations`를 preflight에서 허용할 새 BOTH generation 수의 상한으로 사용한다.
 
-Normal builder는 같은 attempt의 artifacts/digests, verification 및 `replay_frozen_input()` 결과를 확인한다. Advisory set에서 선택한 generation만 삭제 대상으로 고정한다. Newest verified generation, pins 및 선택하지 않은 generation을 보존한다. Plan은 exact artifact sets, local metadata/SHA-256, R2 metadata와 retained set을 bind한다. Legacy builder는 archive A1/A2 evidence와 R2-only targets만 사용하고 기존 non-target inventory 전체를 보존한다. Builder가 생성한 canonical JSON과 SHA-256은 review할 exact plan의 식별자다. 승인은 별도 Human Gate에서 받는다.
+Normal builder는 같은 attempt의 `input.json`, `report.json`, `evidence.json`, `receipt.json`과 `replay_frozen_input()` 결과를 확인한다. Advisory set에서 선택한 generation만 삭제 대상으로 고정한다. Newest verified generation, pins 및 선택하지 않은 generation을 보존한다. Plan은 원본 evidence path와 각 파일의 digest, exact artifact sets, local metadata/SHA-256, R2 metadata와 retained set을 bind한다. Legacy builder는 `verification.json`과 correspondence record의 path/digest를 bind하고, matched file set과 size를 archive/R2 evidence에 대조한다. 기존 non-target inventory 전체를 보존한다. Builder가 생성한 canonical JSON과 SHA-256은 review할 exact plan의 식별자다. 승인은 별도 Human Gate에서 받는다.
 
 ### Gates L2 및 R — deletion executor
 
-`recovery.rotation_execute`는 `mode`, `bindings`, `runtime`, `pins_file`, `writer_env`, `plan_file`, `plan_sha256`, `approval`, `attempt_id`, `max_execution_seconds`를 받는다. Plan 및 current pin JSON은 `private_parent` 아래의 `0600` files다. `approval`에는 `gate` (`L2` 또는 `R`), `reference`, `plan_sha256`, `execution_input_sha256`를 넣는다. 마지막 값은 `approval` field만 제외한 입력의 canonical JSON SHA-256이다. Canonical JSON은 key sort, ASCII escaping, compact separators, trailing newline 없음으로 정의한다. 운영자는 Human이 이 exact plan과 execution input을 승인했는지 확인한다.
+`recovery.rotation_execute`는 `mode`, `bindings`, `runtime`, `pins_file`, `writer_env`, `plan_file`, `plan_sha256`, `source`, `approval`, `attempt_id`, `max_execution_seconds`를 받는다. `source`에는 frozen plan의 같은 이름 field 전체를 넣는다. Plan, 원본 evidence와 current pin JSON은 `private_parent` 아래의 `0600` files다. `approval`에는 `gate` (`L2` 또는 `R`), `reference`, `plan_sha256`, `execution_input_sha256`를 넣는다. 마지막 값은 `approval` field만 제외한 입력의 canonical JSON SHA-256이다. Canonical JSON은 key sort, ASCII escaping, compact separators, trailing newline 없음으로 정의한다. 운영자는 Human이 원본 evidence binding을 포함한 exact plan과 execution input을 승인했는지 확인한다.
+
+Executor는 lock 전에 원본 evidence와 승인된 target subset으로 canonical plan 전체를 다시 만들고 제출한 bytes와 정확히 대조한다. Normal은 frozen advisory report를 replay하고 legacy는 원본 verification과 correspondence를 대조한다. 현재 inventory를 기준으로 retention을 다시 계산하거나 승인된 target을 늘리지 않는다. 이 binding에는 v2 deletion plan과 v2 legacy verification record를 사용한다.
 
 - Lock 이전에 exact plan digest, identity, bindings, pins, credentials, capacity, schedule을 검증한다. 두 mode 모두 기존 local generation과 R2 object identity가 일치해야 한다. 새 generation은 상한 내의 BOTH이며 양쪽의 exact three-file set과 size가 일치해야 한다. 새 generation 모두와 실제 newest completed generation을 reader로 A1/A2 검증하고, newest의 manifest `created_at_utc`에서 6시간 RPO를 확인한다. 승인된 target 및 retained set을 유지한다.
 - Legacy는 각 대상이 여전히 R2-only인지 확인하고 archive file set, identity, size와 SHA-256을 다시 확인한다. Local recovery files와 archive 원본을 보존한다.
-- Nonblocking lock을 잡은 뒤 payload verification을 반복하지 않고 complete inventory, pin authority, archive 및 앞서 검증한 모든 identity를 다시 관찰한다. Inventory는 검증한 preflight 관찰과 정확히 일치해야 하며 삭제 단계에서는 executor가 확인한 승인된 삭제만 반영한다. Drift, unverified addition, lock conflict 또는 time budget 부족은 다음 DELETE 전에 차단한다. Lock은 cooperating backup process의 coordination 수단이다. 외부 R2 writer와의 transaction isolation을 제공하지 않으며 undetected ABA의 가능성이 있다. 운영자는 해당 window에서 다른 writer가 없음을 확인한다.
-- Approved targets만 oldest-first로 처리한다. Exact R2 keys를 개별 DELETE하고 complete paginated LIST로 R2 absence와 retained inventory를 확인한다. 정상 plan은 그 뒤에만 approved local files를 개별 unlink하고 generation directory를 제거한다. Prefix delete, recursive delete, automatic retry, repair 및 resume는 없다.
+- Nonblocking lock을 잡은 뒤 payload verification을 반복하지 않고 complete inventory, pin authority, archive 및 앞서 검증한 모든 identity를 다시 관찰한다. Inventory는 검증한 preflight 관찰과 정확히 일치해야 하며 삭제 단계에서는 executor가 확인한 승인된 삭제만 반영한다.
+- Approved targets만 oldest-first로 처리한다. 각 R2 DELETE 전에 전체 recovery prefix의 complete paginated LIST와 local metadata를 exact expected inventory에 대조하고 lock, deadline, schedule, pins 및 RPO를 재확인한다. 각 요청 후 complete LIST에서 대상 key가 사라진 것을 확인하고 expected inventory를 갱신한다. 자체 삭제 중 생기는 intermediate state는 exact comparison으로 확인한다. 정상 plan은 해당 generation의 모든 R2 key가 사라지고 retained generations와 remaining targets를 포함한 local inventory가 일치한 뒤 local files를 개별 unlink하고 generation directory를 제거한다. Prefix delete, recursive delete, automatic retry, repair 및 resume는 없다.
+- Shared lock은 cooperating backup process를 조정한다. 최종 관찰과 unconditional DELETE 사이에도 외부 writer가 object를 바꿀 수 있다. 운영자는 실행 window에서 다른 writer가 없음을 확인한다.
 
 | Exit | Operator output | Meaning |
 | --- | --- | --- |
@@ -345,7 +350,7 @@ Normal builder는 같은 attempt의 artifacts/digests, verification 및 `replay_
 | `2` | `execution_partial` | 일부 destructive progress가 확인됐으나 전체 완료를 기록하지 못했다 |
 | `3` | `execution_unknown_no_retry` | Remote absence, action result 또는 worker termination 상태를 확정하지 못했다 |
 
-새 private attempt의 `journal.jsonl`에는 각 destructive action의 fsync-backed intent/result, remote absence 관찰, generation completion 및 terminal status를 기록한다. `acknowledged`는 개별 요청 응답이며 R2 absence는 follow-up LIST에서 확인한다. Dangling intent, `unknown`, `unconfirmed`, torn record, missing terminal record 또는 process output 유실은 별도 확인 전까지 결과를 확정할 수 없다. Watchdog가 syscall에서 지연된 worker를 종료하면 마지막 결과 record의 작성이 중단될 수 있다. 승인되지 않은 재실행, artifact 수정 및 state repair를 차단하고 private journal과 상태를 보존한다.
+새 private attempt의 `journal.jsonl`에는 각 destructive action의 fsync-backed intent/result, object별 및 generation별 remote absence 관찰, generation completion 및 terminal status를 기록한다. `acknowledged`는 개별 요청 응답이며 R2 absence는 follow-up LIST에서 확인한다. `not_sent`는 intent를 기록한 뒤 precondition에서 중단한 요청이다. Dangling intent, `unknown`, `unconfirmed`, torn record, missing terminal record 또는 process output 유실은 별도 확인 전까지 결과를 확정할 수 없다. Worker를 종료해도 이미 전송한 DELETE의 결과는 확정할 수 없다. Human은 private journal과 현재 inventory를 대조해 결과를 확인한다. 승인되지 않은 재실행, artifact 수정 및 state repair를 차단하고 private journal과 상태를 보존한다.
 
 ### 사후 검증과 evidence retention
 

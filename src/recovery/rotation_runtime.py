@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -340,13 +341,15 @@ def runtime_preflight(runtime: dict, bindings: dict) -> Path:
     return parent
 
 
-def check_capacity(parent: Path, limits: CollectionLimits) -> None:
+def check_capacity(parent: Path, limits: CollectionLimits, *, capture_count: int = 0) -> None:
     with _directory(parent) as fd:
         capacity = os.fstatvfs(fd)
     block = capacity.f_frsize
     needed, nodes = capacity_required(limits, block)
-    # The A7 budget covers the payload copies. Leave another block and inode for the receipt.
-    require(capacity.f_bavail * block >= needed + block and capacity.f_favail >= nodes + 1)
+    # Legacy captures can outnumber local entries. Each extra capture has four nodes.
+    extra_nodes = 1 + 4 * max(0, capture_count - limits.max_local_entries)
+    require(capacity.f_bavail * block >= needed + extra_nodes * block)
+    require(capacity.f_favail >= nodes + extra_nodes)
 
 
 def remaining(deadline: float) -> float:
@@ -427,61 +430,155 @@ def read_stdin() -> dict:
     with deadline_at(time.monotonic() + 30):
         payload = sys.stdin.buffer.read(INPUT_BYTES + 1)
         require(len(payload) <= INPUT_BYTES)
-        return decode(payload)
+        return decode(payload.decode("utf-8", errors="strict"))
 
 
-def supervise(seconds: int, work, *, unknown: int) -> int:
-    """Stop the one-shot worker even if a blocking syscall delays Python's alarm."""
-    integer(seconds, 1, 14400)
-    deadline = time.monotonic() + seconds
-    reader, writer = os.pipe()
+_STOP_SIGNALS = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+_PR_SET_PDEATHSIG = 1
+
+
+@contextmanager
+def supervisor_signals():
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+    handlers = {sig: signal.getsignal(sig) for sig in _STOP_SIGNALS | {signal.SIGCHLD}}
+    reader, writer = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    previous_wakeup = signal.set_wakeup_fd(writer, warn_on_full_buffer=False)
     try:
-        pid = os.fork()
-    except OSError:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        for sig in _STOP_SIGNALS:
+            signal.signal(sig, lambda *_: None)
+        yield reader, writer, mask
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        signal.set_wakeup_fd(previous_wakeup)
         os.close(reader)
         os.close(writer)
-        raise
-    if pid == 0:
-        os.close(reader)
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+        for sig in signal.sigpending() & _STOP_SIGNALS:
+            signal.sigwait({sig})
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
+def run_supervised_worker(parent, reader, writer, stop_reader, stop_writer, mask, deadline, work):
+    exit_code = 1
+    try:
+        # SIGKILL covers loss of the supervisor even while the worker is in a blocking call.
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+        require(libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) == 0)
+        require(os.getppid() == parent)
+        signal.set_wakeup_fd(-1)
+        for fd in (reader, stop_reader, stop_writer):
+            os.close(fd)
+        for sig in _STOP_SIGNALS:
+            signal.signal(sig, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask - _STOP_SIGNALS)
 
         def lock_watchdog(lock_deadline: float) -> None:
             os.write(writer, f"L{lock_deadline}\n".encode())
 
-        try:
-            code = work(deadline, lock_watchdog)
-            os.write(writer, f"S{code}\n".encode())
-        except (Exception, DeadlineExpired, KeyboardInterrupt):
-            pass
-        finally:
-            os._exit(0)
-    os.close(writer)
+        code = work(deadline, lock_watchdog)
+        os.write(writer, f"S{code}\n".encode())
+        exit_code = 0
+    finally:
+        os._exit(exit_code)
+
+
+def worker_result(reader, stop_reader, deadline, unknown):
     status, lock_deadline = None, deadline
     pending = b""
-    try:
-        while True:
-            timeout = remaining(min(deadline, lock_deadline))
-            if not select.select([reader], [], [], timeout)[0]:
-                break
-            chunk = os.read(reader, 256)
-            if not chunk:
-                break
-            pending += chunk
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                if line.startswith(b"L"):
-                    lock_deadline = float(line[1:])
-                elif line.startswith(b"S"):
-                    status = int(line[1:])
-        if status is not None:
-            os.waitpid(pid, 0)
+    while True:
+        timeout = remaining(lock_deadline)
+        ready, _, _ = select.select([reader, stop_reader], [], [], timeout)
+        require(reader in ready and stop_reader not in ready)
+        chunk = os.read(reader, 256)
+        if not chunk:
+            require(not pending and status is not None)
             return status
-    except (DeadlineExpired, KeyboardInterrupt):
+        pending += chunk
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            require(status is None)
+            if line.startswith(b"L"):
+                lock_deadline = float(line[1:])
+                require(0 < lock_deadline <= deadline)
+            else:
+                require(
+                    line.startswith(b"S")
+                    and line[1:] in {str(i).encode() for i in range(unknown + 1)}
+                )
+                status = int(line[1:])
+        require(len(pending) <= 64)
+
+
+def reap_worker(pid, deadline, stop_reader=None):
+    while True:
+        if stop_reader is not None:
+            require(not select.select([stop_reader], [], [], 0)[0])
+        waited, status = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return status
+        time.sleep(min(0.01, remaining(deadline)))
+
+
+def terminate_worker(pid):
+    try:
+        waited, _ = os.waitpid(pid, os.WNOHANG)
+        if waited == pid:
+            return
+    except ChildProcessError:
+        return
+    except OSError:
         pass
-    finally:
-        os.close(reader)
     try:
         os.kill(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    os.waitpid(pid, os.WNOHANG)
-    return unknown
+    reap_worker(pid, time.monotonic() + 2)
+
+
+def supervise(seconds: int, work, *, unknown: int) -> int:
+    """Return a result only after receiving a valid status and confirming worker exit."""
+    integer(seconds, 1, 14400)
+    deadline = time.monotonic() + seconds
+    pid = None
+    forked = False
+    try:
+        with supervisor_signals() as (stop_reader, stop_writer, mask):
+            parent = os.getpid()
+            reader, writer = os.pipe()
+            try:
+                pid = os.fork()
+            except BaseException:
+                os.close(reader)
+                os.close(writer)
+                raise
+            if pid == 0:
+                run_supervised_worker(
+                    parent, reader, writer, stop_reader, stop_writer, mask, deadline, work
+                )
+            forked = True
+
+            try:
+                os.close(writer)
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask - _STOP_SIGNALS)
+                code = worker_result(reader, stop_reader, deadline, unknown)
+                status = reap_worker(pid, deadline, stop_reader)
+                pid = None
+                require(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0)
+                require(not select.select([stop_reader], [], [], 0)[0])
+                return code
+            finally:
+                try:
+                    os.close(reader)
+                finally:
+                    if pid is not None:
+                        try:
+                            terminate_worker(pid)
+                        except (Exception, DeadlineExpired, KeyboardInterrupt):
+                            pass
+    except (Exception, DeadlineExpired, KeyboardInterrupt):
+        if forked:
+            return unknown
+        raise
