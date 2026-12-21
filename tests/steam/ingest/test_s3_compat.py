@@ -11,6 +11,7 @@ import pytest
 from steam.ingest.s3_compat import (
     S3CompatibleObjectStoreClient,
     S3CompatibleObjectStoreConfig,
+    S3CompatibleObjectStoreError,
     S3CompatibleObjectStorePreconditionFailed,
 )
 
@@ -333,3 +334,36 @@ def test_list_transport_failure_does_not_expose_provider_detail():
         client.list_objects_v2_page(prefix="postgres-recovery/v1/")
     assert str(error.value) == "list_objects_v2_page failed"
     assert error.value.__suppress_context__
+
+
+@pytest.mark.parametrize("outcome", [204, 200, 202, 206, 404, None, TimeoutError, OSError])
+def test_delete_object_signed_once_requires_explicit_204(outcome) -> None:
+    calls = []
+
+    def transport(request, *, context):
+        calls.append(request)
+        if isinstance(outcome, type):
+            raise outcome("private transport detail")
+        response = _FakeResponse()
+        response.status = outcome
+        return response
+
+    config = S3CompatibleObjectStoreConfig(
+        "https://storage.example.test", "synthetic-bucket", "auto", "test-key", "test-secret",
+        key_prefix="synthetic",
+        use_path_style=True,
+    )
+    client = S3CompatibleObjectStoreClient(config, transport=transport)
+    if outcome == 204:
+        assert client.delete_object("sample/file name") is None
+    else:
+        with pytest.raises(S3CompatibleObjectStoreError, match="^delete_object result unknown$"):
+            client.delete_object("sample/file name")
+    request, = calls
+    assert request.full_url == "https://storage.example.test/synthetic-bucket/synthetic/sample/file%20name"
+    assert request.get_method() == "DELETE" and request.data is None
+    assert request.get_header("Authorization").startswith("AWS4-HMAC-SHA256 Credential=test-key/")
+    assert request.get_header("X-amz-content-sha256") == (
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    )
+    assert not request.has_header("If-match")

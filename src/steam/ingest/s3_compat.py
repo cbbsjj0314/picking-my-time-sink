@@ -463,6 +463,24 @@ class S3CompatibleObjectStoreClient:
                 f"{method} {url} failed with HTTP {exc.code}: {body_excerpt}"
             ) from exc
 
+    def delete_object(self, object_key: str) -> None:
+        """Send a single signed DELETE. The caller must confirm absence by listing."""
+        url, headers = self._build_headers(
+            method="DELETE",
+            object_key=object_key,
+            payload_hash=hashlib.sha256(b"").hexdigest(),
+            content_type=None,
+            now=datetime.now(UTC),
+        )
+        try:
+            with self._transport(
+                Request(url=url, method="DELETE", headers=headers), context=self._ssl_context()
+            ) as response:
+                if response.status != 204:
+                    raise ValueError("unexpected DELETE status")
+        except Exception:
+            raise S3CompatibleObjectStoreError("delete_object result unknown") from None
+
     def put_bytes(
         self,
         *,

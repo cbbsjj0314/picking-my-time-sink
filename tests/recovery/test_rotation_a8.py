@@ -1,0 +1,900 @@
+from __future__ import annotations
+
+import copy
+import json
+import os
+import stat
+import subprocess
+import sys
+import textwrap
+import time
+from dataclasses import asdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+import pytest
+from test_rotation_collect import Response, Transport, generation
+
+from recovery import rotation_execute as execute
+from recovery import rotation_legacy as legacy
+from recovery import rotation_plan as plan
+from recovery import rotation_runtime as runtime
+from recovery import rotation_wsl as wsl
+from recovery.rotation_collect import PREFIX, CollectionLimits
+from recovery.scheduled_backup import RecoveryRunLock
+from steam.ingest.s3_compat import S3CompatibleObjectStoreClient
+
+APPROVAL = "https://github.com/cbbsjj0314/picking-my-time-sink/pull/1#issuecomment-1"
+PINS = {"confirmed": True, "authority_ref": APPROVAL, "pins": []}
+LIMITS = CollectionLimits(30, 1024, 100_000, 40, 100, page_size=3, max_page_bytes=4096)
+EXECUTION = {
+    "max_deletions": 2,
+    "max_execution_seconds": 60,
+    "max_lock_seconds": 30,
+    "max_new_generations": 1,
+}
+
+
+def stamp(value):
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class DeleteTransport(Transport):
+    def __init__(self, objects):
+        super().__init__(objects)
+        self.deletes = []
+        self.delete_hook = None
+
+    def __call__(self, request, *, context):
+        if request.get_method() == "GET":
+            return super().__call__(request, context=context)
+        assert request.get_method() == "DELETE"
+        key = unquote(urlsplit(request.full_url).path).removeprefix("/bucket/")
+        self.deletes.append(key)
+        if self.delete_hook is not None:
+            return self.delete_hook(key)
+        return self.remove(key)
+
+    def remove(self, key):
+        del self.objects[key]
+        response = Response()
+        response.status = 204
+        return response
+
+
+def private(path, payload):
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    return path
+
+
+def credentials(path, endpoint, username):
+    values = {
+        "ENDPOINT_URL": endpoint,
+        "BUCKET": "bucket",
+        "REGION": "auto",
+        "ACCESS_KEY_ID": username,
+        "SECRET_ACCESS_KEY": "test-secret",
+    }
+    return private(path, "".join(f"PMTS_RECOVERY_R2_{k}={v}\n" for k, v in values.items()).encode())
+
+
+def add_generation(env, name, age, *, root=None):
+    root = root or env["root"]
+    directory = generation(root, name)
+    manifest_path = directory / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    created = datetime.now(UTC) - age
+    manifest.update(
+        created_at_utc=stamp(created), completed_at_utc=stamp(created + timedelta(seconds=1))
+    )
+    manifest_path.write_bytes(runtime.canonical(manifest))
+    for entry in directory.iterdir():
+        env["transport"].objects[f"{PREFIX}{name}/{entry.name}"] = entry.read_bytes()
+    return directory
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    root = tmp_path / "root"
+    root.mkdir()
+    lock = private(tmp_path / "lock", b"")
+    info = lock.stat()
+    endpoint = "https://synthetic-example.r2.cloudflarestorage.com"
+    reader = credentials(tmp_path / "reader", endpoint, "test-reader")
+    writer = credentials(tmp_path / "writer", endpoint, "test-writer")
+    pins = private(parent / "pins.json", runtime.canonical(PINS))
+    code = tmp_path / "synthetic-checkout"
+    code.mkdir()
+
+    def checkout(path, revision):
+        runtime.require(path == code and revision == "a" * 40)
+
+    # Keep metadata and identity checks while replacing the root-owned checkout and /tmp ancestry.
+    def trusted(path, uid, *, file=False):
+        info = path.lstat()
+        runtime.require(stat.S_ISREG(info.st_mode) if file else stat.S_ISDIR(info.st_mode))
+        runtime.require(info.st_uid == uid and not info.st_mode & 0o022)
+        return info
+
+    monkeypatch.setattr(runtime, "trusted_path", trusted)
+    monkeypatch.setattr(execute, "trusted_path", trusted)
+    monkeypatch.setattr(runtime, "check_checkout", checkout)
+    monkeypatch.setattr(execute, "check_checkout", checkout)
+    transport = DeleteTransport({})
+    settings = {
+        "code_root": str(code),
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "supplementary_gids": sorted(set(os.getgroups())),
+        "reader_env": str(reader),
+        "private_parent": str(parent),
+        "request_seconds": 2,
+        "limits": asdict(LIMITS),
+        "schedule": {
+            "authority_ref": "synthetic-schedule",
+            "utc_slots": [(datetime.now(UTC) + timedelta(hours=2)).strftime("%H:%M:%S")],
+            "valid_until_utc": stamp(datetime.now(UTC) + timedelta(hours=4)),
+            "guard_seconds": 60,
+        },
+    }
+    if os.getuid() == 0 or os.getgid() == 0 or 0 in os.getgroups():
+        # Validation still exercises the reviewed non-root UID/GID values on a root test runner.
+        settings.update(uid=1234, gid=1234, supplementary_gids=[1234])
+        for name in ("getuid", "geteuid", "getgid", "getegid"):
+            monkeypatch.setattr(runtime.os, name, lambda: 1234)
+        monkeypatch.setattr(runtime.os, "getgroups", lambda: [1234])
+
+        def trusted(path, uid, *, file=False):
+            from types import SimpleNamespace
+
+            info = path.lstat()
+            runtime.require(stat.S_ISREG(info.st_mode) if file else stat.S_ISDIR(info.st_mode))
+            runtime.require(info.st_uid == 0 and not info.st_mode & 0o022)
+            return SimpleNamespace(
+                st_uid=uid,
+                st_mode=info.st_mode,
+                st_nlink=info.st_nlink,
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_size=info.st_size,
+                st_mtime_ns=info.st_mtime_ns,
+                st_ctime_ns=info.st_ctime_ns,
+            )
+
+        monkeypatch.setattr(runtime, "trusted_path", trusted)
+        monkeypatch.setattr(execute, "trusted_path", trusted)
+    bindings = {
+        "revision": "a" * 40,
+        "recovery_root": str(root),
+        "lock_path": str(lock),
+        "lock_identity": [info.st_dev, info.st_ino],
+        "target": {"endpoint": endpoint, "bucket": "bucket", "key_root": PREFIX},
+    }
+    return {
+        "parent": parent,
+        "root": root,
+        "transport": transport,
+        "pins": pins,
+        "writer": writer,
+        "runtime": settings,
+        "bindings": bindings,
+        "client": lambda config, *_: S3CompatibleObjectStoreClient(config, transport=transport),
+    }
+
+
+def collect_input(env):
+    return {
+        "mode": "wsl2-collection",
+        "gate_ref": APPROVAL,
+        "pins": copy.deepcopy(PINS),
+        "attempt_id": "collection",
+        "bindings": env["bindings"],
+        "runtime": env["runtime"],
+        "max_execution_seconds": 60,
+    }
+
+
+def run_collection(env):
+    assert wsl.run_collection(collect_input(env), make_client=env["client"]) == 0
+    attempt = env["parent"] / "collection"
+    return {
+        "input_json": (attempt / "input.json").read_bytes(),
+        "report_json": (attempt / "report.json").read_bytes(),
+        "evidence_json": (attempt / "evidence.json").read_bytes(),
+        "expected_evidence_sha256": json.loads((attempt / "receipt.json").read_bytes())[
+            "evidence_sha256"
+        ],
+    }
+
+
+@pytest.fixture
+def collected(env):
+    for index in range(12):
+        add_generation(env, f"sample-{index:02}", timedelta(minutes=14 - index))
+    artifacts = run_collection(env)
+    candidates = json.loads(artifacts["report_json"])["advisory_candidates"]
+    return artifacts, [row["generation_id"] for row in candidates][:2]
+
+
+def make_plan(env, collected, *, execution=None, targets=None):
+    artifacts, approved = collected
+    return plan.build_normal_plan(
+        **artifacts,
+        bindings=env["bindings"],
+        pins=PINS,
+        execution=execution or EXECUTION,
+        targets=approved if targets is None else targets,
+    )
+
+
+def seal(value):
+    value["approval"] = {
+        "gate": "R" if value["mode"] == "normal" else "L2",
+        "reference": APPROVAL,
+        "plan_sha256": value["plan_sha256"],
+        "execution_input_sha256": runtime.digest(
+            runtime.canonical({key: item for key, item in value.items() if key != "approval"})
+        ),
+    }
+    return value
+
+
+def execution_input(env, frozen, *, mode="normal"):
+    payload, sha256 = frozen
+    plan_path = private(env["parent"] / "plan.json", payload)
+    return seal(
+        {
+            "mode": mode,
+            "plan_file": str(plan_path),
+            "plan_sha256": sha256,
+            "pins_file": str(env["pins"]),
+            "writer_env": str(env["writer"]),
+            "attempt_id": "execution",
+            "bindings": copy.deepcopy(env["bindings"]),
+            "runtime": env["runtime"],
+            "max_execution_seconds": EXECUTION["max_execution_seconds"],
+        }
+    )
+
+
+def execute_and_journal(env, value):
+    status = execute.run_execution(value, make_client=env["client"])
+    path = env["parent"] / value["attempt_id"] / "journal.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if events:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    return status, events
+
+
+def test_caller_real_collector_one_attempt_and_fixed_status(env, monkeypatch, capsys):
+    add_generation(env, "sample-01", timedelta(minutes=5))
+    calls = []
+    actual = wsl.collect_inventory
+
+    def wrapped(**kwargs):
+        calls.append(kwargs)
+        return actual(**kwargs)
+
+    monkeypatch.setattr(wsl, "collect_inventory", wrapped)
+    monkeypatch.setattr(wsl, "read_stdin", lambda: collect_input(env))
+    monkeypatch.setattr(wsl, "client_for", env["client"])
+    monkeypatch.setattr(
+        wsl, "supervise", lambda seconds, work, **kwargs: work(time.monotonic() + seconds, None)
+    )
+    assert wsl.main([]) == 0
+    assert len(calls) == 1
+    assert calls[0]["pins"].authority_ref == APPROVAL
+    assert wsl.main([]) == 2
+    assert len(calls) == 1
+    assert capsys.readouterr().out.splitlines() == [wsl.STATUSES[0], wsl.STATUSES[2]]
+
+
+@pytest.mark.parametrize(
+    "case", ["unknown", "mode", "uid", "revision", "bucket", "mapping", "lock", "pin", "slot"]
+)
+def test_caller_invalid_input_never_collects(env, case):
+    value = collect_input(env)
+    if case == "unknown":
+        value[case] = "private"
+    elif case == "mode":
+        value[case] = "writer"
+    elif case == "uid":
+        value["runtime"][case] += 1
+    elif case == "revision":
+        value["bindings"][case] = "b" * 40
+    elif case == "bucket":
+        value["bindings"]["target"][case] = "different"
+    elif case == "mapping":
+        value["bindings"]["target"]["key_root"] += "unexpected/"
+    elif case == "lock":
+        value["bindings"]["lock_identity"][1] += 1
+    elif case == "pin":
+        value["pins"]["confirmed"] = False
+    else:
+        value["runtime"]["schedule"]["utc_slots"] = [datetime.now(UTC).strftime("%H:%M:%S")]
+    assert wsl.run_collection(value, make_client=env["client"]) == 2
+    assert not env["transport"].calls
+
+
+@pytest.mark.parametrize(
+    "payload", ['{"mode":"x","mode":"y"}', '{"nested":{"a":1,"a":2}}', '{"a":NaN}', "[]"]
+)
+def test_strict_stdin_json(payload):
+    with pytest.raises(ValueError):
+        runtime.decode(payload)
+
+
+@pytest.mark.parametrize(
+    "case", ["mode", "symlink", "directory", "hardlink", "duplicate", "extra", "owner"]
+)
+def test_reader_file_metadata_and_exact_keys(env, monkeypatch, case):
+    source = Path(env["runtime"]["reader_env"])
+    if case == "mode":
+        source.chmod(0o640)
+    elif case == "symlink":
+        source.rename(source.with_suffix(".real"))
+        source.symlink_to(source.with_suffix(".real"))
+    elif case == "directory":
+        source.unlink()
+        source.mkdir()
+    elif case == "hardlink":
+        os.link(source, source.with_suffix(".hardlink"))
+    elif case in ("extra", "duplicate"):
+        with source.open("a") as output:
+            output.write("OTHER=value\n" if case == "extra" else "PMTS_RECOVERY_R2_BUCKET=bucket\n")
+    else:
+
+        def wrong_owner(*args, **kwargs):
+            from types import SimpleNamespace
+
+            return SimpleNamespace(st_uid=-1, st_mode=0o600, st_nlink=1)
+
+        monkeypatch.setattr(runtime, "trusted_path", wrong_owner)
+    assert wsl.run_collection(collect_input(env), make_client=env["client"]) == 2
+    assert not env["transport"].calls
+
+
+def test_caller_capacity_and_blocked_status(env, monkeypatch):
+    add_generation(env, "sample-01", timedelta(minutes=5))
+    real_statvfs = os.fstatvfs
+
+    def small(fd):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(f_frsize=4096, f_bavail=0, f_favail=0)
+
+    monkeypatch.setattr(runtime.os, "fstatvfs", small)
+    assert wsl.run_collection(collect_input(env), make_client=env["client"]) == 2
+    monkeypatch.setattr(runtime.os, "fstatvfs", real_statvfs)
+    env["transport"].objects.pop(f"{PREFIX}sample-01/manifest.json")
+    assert wsl.run_collection(collect_input(env), make_client=env["client"]) == 1
+
+
+def test_request_deadline_includes_response_consumption(monkeypatch):
+    from urllib.request import Request
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert 0 < timeout <= 0.05
+            return Response(b"synthetic")
+
+    monkeypatch.setattr(runtime, "build_opener", lambda *args: Opener())
+    request = Request("https://example.invalid", method="GET")
+    transport = runtime.bounded_transport(0.05, time.monotonic() + 2)
+    with (
+        pytest.raises(TimeoutError, match="^recovery request timed out$"),
+        transport(request, context=None),
+    ):
+        time.sleep(0.2)
+
+
+def test_collection_wall_deadline(env):
+    def stalled(**kwargs):
+        time.sleep(1)
+        pytest.fail("collection continued beyond deadline")
+
+    assert (
+        wsl.run_collection(
+            collect_input(env),
+            collector=stalled,
+            make_client=env["client"],
+            deadline=time.monotonic() + 0.1,
+        )
+        == 3
+    )
+
+
+def test_watchdog_stops_unresponsive_worker():
+    program = textwrap.dedent("""
+        import signal
+        import time
+        from recovery.rotation_runtime import supervise
+
+        def worker(deadline, watchdog):
+            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+            watchdog(time.monotonic() + 0.03)
+            time.sleep(2)
+            return 0
+
+        raise SystemExit(supervise(1, worker, unknown=3))
+    """)
+    result = subprocess.run(
+        [sys.executable, "-c", program], cwd=Path(__file__).resolve().parents[2], timeout=3
+    )
+    assert result.returncode == 3
+
+
+def test_plan_canonical_binding_and_retained_set(env, collected):
+    payload, sha256 = make_plan(env, collected)
+    assert (payload, sha256) == make_plan(env, collected, targets=list(reversed(collected[1])))
+    frozen = json.loads(payload)
+    assert runtime.digest(payload) == sha256
+    assert frozen["bindings"] == env["bindings"]
+    assert frozen["pins"] == PINS and frozen["execution"] == EXECUTION
+    assert set(frozen["retained"]) == set(frozen["records"]) - set(frozen["targets"])
+    first = frozen["targets"][0]
+    assert frozen["state"]["local"][first]["files"]["manifest.json"][2] & stat.S_IFREG
+    assert len(frozen["records"][first]["hashes"]["manifest.json"]) == 64
+    assert frozen["state"]["remote"][f"{PREFIX}{first}/manifest.json"]["etag"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "mixed",
+        "modified_evidence",
+        "replay",
+        "blocked",
+        "unauthorized",
+        "pins",
+        "binding",
+        "duplicate",
+    ],
+)
+def test_normal_plan_rejects_unbound_or_inconsistent_artifacts(env, collected, case):
+    artifacts, targets = copy.deepcopy(collected)
+    bindings, pins = copy.deepcopy(env["bindings"]), copy.deepcopy(PINS)
+    if case == "mixed":
+        artifacts["input_json"] = artifacts["input_json"].replace(
+            b'"collection"', b'"another-attempt"'
+        )
+    elif case == "modified_evidence":
+        artifacts["evidence_json"] += b" "
+    elif case in ("replay", "blocked"):
+        report = json.loads(artifacts["report_json"])
+        report["candidate_set_status"] = "blocked" if case == "blocked" else "unknown"
+        artifacts["report_json"] = runtime.canonical(report)
+        evidence = json.loads(artifacts["evidence_json"])
+        evidence["report_sha256"] = runtime.digest(artifacts["report_json"])
+        artifacts["evidence_json"] = runtime.canonical(evidence)
+        artifacts["expected_evidence_sha256"] = runtime.digest(artifacts["evidence_json"])
+    elif case == "unauthorized":
+        targets = ["sample-11"]
+    elif case == "pins":
+        pins["authority_ref"] = pins["authority_ref"] + "9"
+    elif case == "binding":
+        bindings["lock_identity"][1] += 1
+    else:
+        targets = targets[:1] * 2
+    with pytest.raises(ValueError):
+        plan.build_normal_plan(
+            **artifacts, bindings=bindings, pins=pins, execution=EXECUTION, targets=targets
+        )
+
+
+def test_plan_rejects_an_actually_blocked_collection(env):
+    add_generation(env, "sample-01", timedelta(minutes=5))
+    env["transport"].objects.pop(f"{PREFIX}sample-01/manifest.json")
+    assert wsl.run_collection(collect_input(env), make_client=env["client"]) == 1
+    attempt = env["parent"] / "collection"
+    artifacts = {
+        name: (attempt / name.replace("_", ".")).read_bytes()
+        for name in ("input_json", "report_json", "evidence_json")
+    }
+    with pytest.raises(ValueError):
+        plan.build_normal_plan(
+            **artifacts,
+            expected_evidence_sha256=runtime.digest(artifacts["evidence_json"]),
+            bindings=env["bindings"],
+            pins=PINS,
+            execution=EXECUTION,
+            targets=["sample-01"],
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "approval",
+        "digest",
+        "binding",
+        "pins",
+        "rpo",
+        "inventory",
+        "lock",
+        "a2",
+        "append_limit",
+        "locked_change",
+        "locked_new",
+        "locked_pins",
+        "unsafe_local",
+        "unsafe_remote",
+        "count",
+    ],
+)
+def test_executor_preconditions_send_zero_destructive_requests(env, collected, monkeypatch, case):
+    value = execution_input(env, make_plan(env, collected))
+    root, transport = env["root"], env["transport"]
+    if case == "approval":
+        value["approval"]["gate"] = "L2"
+    elif case == "digest":
+        value["plan_sha256"] = "c" * 64
+        seal(value)
+    elif case == "binding":
+        value["bindings"]["revision"] = "b" * 40
+        seal(value)
+    elif case == "pins":
+        private(env["pins"], runtime.canonical(PINS | {"authority_ref": APPROVAL + "9"}))
+    elif case == "rpo":
+        monkeypatch.setattr(execute, "datetime", _LaterClock)
+    elif case == "inventory":
+        transport.objects.pop(f"{PREFIX}sample-01/manifest.json")
+    elif case == "a2":
+        add_generation(env, "new-01", timedelta(minutes=1))
+        dump = f"{PREFIX}new-01/appdb.dump"
+        transport.objects[dump] = b"!" * len(transport.objects[dump])
+    elif case == "append_limit":
+        for name in ("new-01", "new-02"):
+            add_generation(env, name, timedelta(minutes=1))
+    elif case.startswith("locked_"):
+        actual_acquire = RecoveryRunLock.acquire
+
+        def acquire(lock):
+            if case == "locked_change":
+                path = root / "completed/sample-11/appdb.dump"
+                path.write_bytes(path.read_bytes())
+            elif case == "locked_new":
+                add_generation(env, "new-01", timedelta(minutes=1))
+            else:
+                private(env["pins"], runtime.canonical(PINS | {"authority_ref": APPROVAL + "9"}))
+            return actual_acquire(lock)
+
+        monkeypatch.setattr(RecoveryRunLock, "acquire", acquire)
+    elif case == "unsafe_local":
+        target = root / "completed" / collected[1][0]
+        target.rename(root / "moved")
+        target.symlink_to(root / "moved", target_is_directory=True)
+    elif case == "unsafe_remote":
+        transport.objects[f"{PREFIX}../manifest.json"] = b"synthetic"
+    elif case == "count":
+        frozen = json.loads(Path(value["plan_file"]).read_bytes())
+        frozen["execution"]["max_deletions"] = 1
+        patched = runtime.canonical(frozen)
+        private(Path(value["plan_file"]), patched)
+        value["plan_sha256"] = runtime.digest(patched)
+        seal(value)
+    if case == "lock":
+        with RecoveryRunLock(Path(env["bindings"]["lock_path"])):
+            code, _ = execute_and_journal(env, value)
+    else:
+        code, _ = execute_and_journal(env, value)
+    assert code == 1
+    assert transport.deletes == []
+
+
+class _LaterClock:
+    @staticmethod
+    def now(tz):
+        return datetime.now(tz) + timedelta(hours=7)
+
+
+def test_executor_checks_actual_newest_and_all_new_additions(env, collected, monkeypatch):
+    frozen = make_plan(env, collected)
+    value = execution_input(env, frozen)
+    add_generation(env, "added-but-older", timedelta(minutes=40))
+    verified = []
+    real_verify = execute.verify_copy
+
+    def verify(destination, *args):
+        verified.append(destination.name)
+        return real_verify(destination, *args)
+
+    monkeypatch.setattr(execute, "verify_copy", verify)
+    syncs = []
+    fsync = os.fsync
+
+    def synced(fd):
+        syncs.append(os.readlink(f"/proc/self/fd/{fd}"))
+        return fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", synced)
+
+    def before_delete(key):
+        assert syncs[-1].endswith("/journal.jsonl")
+        records = (env["parent"] / "execution" / "journal.jsonl").read_text().splitlines()
+        assert json.loads(records[-1])["event"] == "intent"
+        assert json.loads(records[-1])["name"] == key
+        return env["transport"].remove(key)
+
+    env["transport"].delete_hook = before_delete
+    status, events = execute_and_journal(env, value)
+    assert status == 0
+    assert verified == ["added-but-older", "sample-11"]
+    targets = json.loads(frozen[0])["targets"]
+    assert [key.split("/")[-2] for key in env["transport"].deletes] == [
+        name for name in targets for _ in range(3)
+    ]
+    assert all(not (env["root"] / "completed" / name).exists() for name in targets)
+    assert {
+        (env["root"] / "completed" / name).name for name in json.loads(frozen[0])["retained"]
+    } <= {path.name for path in (env["root"] / "completed").iterdir()}
+    for name in targets:
+        confirmed = next(
+            i
+            for i, event in enumerate(events)
+            if event.get("generation") == name and event["event"] == "remote_absence"
+        )
+        assert all(
+            i > confirmed
+            for i, event in enumerate(events)
+            if event.get("generation") == name and event.get("action") in {"unlink", "rmdir"}
+        )
+    assert len([event for event in events if event["event"] == "intent"]) == 14
+    assert len([event for event in events if event["event"] == "result"]) == 14
+    assert events[-1]["status"] == "completed"
+
+
+@pytest.mark.parametrize("case", ["http", "timeout", "remaining", "incomplete", "deadline"])
+def test_executor_uncertain_remote_outcome_keeps_local_generation(env, collected, case):
+    value = execution_input(env, make_plan(env, collected))
+    transport = env["transport"]
+    first = collected[1][0]
+
+    def stop(key):
+        if case == "timeout":
+            raise TimeoutError("private payload must not escape")
+        if case == "deadline":
+            time.sleep(2)
+        if case == "incomplete":
+            transport.edit_page = lambda xml, token: xml if token is None else "broken page"
+            return transport.remove(key)
+        response = Response()
+        response.status = 500 if case == "http" else 204
+        return response
+
+    transport.delete_hook = stop
+    if case == "deadline":
+        code = execute.run_execution(
+            value,
+            make_client=env["client"],
+            deadline=time.monotonic() + 0.7,
+        )
+        path = env["parent"] / "execution" / "journal.jsonl"
+        events = [json.loads(line) for line in path.read_text().splitlines()]
+    else:
+        code, events = execute_and_journal(env, value)
+    assert code == 3
+    assert len(transport.deletes) == (3 if case in {"remaining", "incomplete"} else 1)
+    assert (env["root"] / "completed" / first / "manifest.json").exists()
+    assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+    assert events[-1]["status"] == "execution_unknown_no_retry"
+    assert any(event.get("status") in {"unknown", "unconfirmed"} for event in events)
+    assert "private payload" not in json.dumps(events)
+    with RecoveryRunLock(Path(env["bindings"]["lock_path"])):
+        pass
+
+
+def test_known_partial_execution_is_not_success(env, collected, monkeypatch):
+    value = execution_input(env, make_plan(env, collected))
+    actual = execute.delete_local
+
+    def stop_on_second(root, state, name, *args):
+        if name == collected[1][1]:
+            raise ValueError("synthetic local mismatch")
+        return actual(root, state, name, *args)
+
+    monkeypatch.setattr(execute, "delete_local", stop_on_second)
+    status, events = execute_and_journal(env, value)
+    assert status == 2
+    assert events[-1]["status"] == "execution_partial"
+    assert events[-1]["generations"] == 1
+    assert (env["root"] / "completed" / collected[1][1]).exists()
+
+
+def normalized_inventory(archive_paths):
+    return runtime.canonical(
+        {
+            "generations": [
+                {
+                    "generation_id": path.name,
+                    "files": [
+                        {"name": entry.name, "size": entry.stat().st_size}
+                        for entry in sorted(path.iterdir())
+                    ],
+                }
+                for path in archive_paths
+            ]
+        }
+    )
+
+
+def test_offline_detects_size_unmatched_and_duplicates(tmp_path):
+    archive = generation(tmp_path, "archive")
+    other = generation(tmp_path, "other")
+    archive_payload = normalized_inventory([archive])
+    remote_payload = json.loads(normalized_inventory([archive, other]))
+    remote_payload["generations"][0]["files"][0]["size"] += 1
+    result = legacy.compare_inventories(runtime.canonical(remote_payload), archive_payload)
+    assert result["matched"] == {}
+    assert result["mismatched"] == ["archive"] and result["r2_only"] == ["other"]
+    remote_payload["generations"] *= 2
+    with pytest.raises(ValueError):
+        legacy.compare_inventories(runtime.canonical(remote_payload), archive_payload)
+
+
+@pytest.fixture
+def legacy_input(env):
+    add_generation(env, "retained", timedelta(minutes=5))
+    archive = add_generation(env, "legacy", timedelta(days=2), root=env["root"].parent / "archive")
+    payload = normalized_inventory([archive])
+    record = legacy.compare_inventories(payload, payload)
+    path = private(env["parent"] / "correspondence.json", runtime.canonical(record))
+    config = {
+        "mode": "l1",
+        "gate_ref": APPROVAL,
+        "runtime": env["runtime"],
+        "bindings": env["bindings"],
+        "pins": PINS,
+        "archive_root": str(archive.parent),
+        "attempt_id": "legacy-check",
+        "targets": ["legacy"],
+        "max_execution_seconds": 60,
+        "correspondence": str(path),
+    }
+    return config, archive
+
+
+def build_legacy(env):
+    evidence = env["parent"] / "legacy-check" / "verification.json"
+    return plan.build_legacy_plan(
+        evidence_json=evidence.read_bytes(),
+        bindings=env["bindings"],
+        pins=PINS,
+        execution=EXECUTION | {"max_new_generations": 0},
+        targets=["legacy"],
+    )
+
+
+@pytest.mark.parametrize("failure", ["a1", "a2", None])
+def test_legacy_readback_preserves_archive_and_binds_evidence(env, legacy_input, failure):
+    config, archive = legacy_input
+    dump = archive / "appdb.dump"
+    if failure == "a1":
+        dump.write_bytes(b"!" * dump.stat().st_size)
+    elif failure == "a2":
+        env["transport"].objects[f"{PREFIX}legacy/appdb.dump"] = b"!" * dump.stat().st_size
+    original = {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in archive.iterdir()
+    }
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (
+        (0, 1) if failure else (1, 0)
+    )
+    assert original == {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in archive.iterdir()
+    }
+    if failure:
+        with pytest.raises(ValueError):
+            build_legacy(env)
+    else:
+        frozen = json.loads(build_legacy(env)[0])
+        assert frozen["mode"] == "legacy" and frozen["targets"] == ["legacy"]
+        assert "legacy" not in frozen["state"]["local"]
+        assert frozen["retained"] == ["retained"]
+        identity = frozen["records"]["legacy"]
+        assert identity["remote"]["appdb.dump"]["last_modified"]
+        assert runtime.digest(original["appdb.dump"][0]) == identity["hashes"]["appdb.dump"]
+        assert frozen["source"]["kind"] == plan.LEGACY
+
+
+@pytest.mark.parametrize("case", ["archive_mismatch", "not_r2_only", None])
+def test_legacy_executor_checks_archive_and_never_unlinks_local(
+    env, legacy_input, monkeypatch, case
+):
+    config, archive = legacy_input
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    frozen = build_legacy(env)
+    value = execution_input(env, frozen, mode="legacy")
+    if case == "archive_mismatch":
+        dump = archive / "appdb.dump"
+        dump.write_bytes(b"!" * dump.stat().st_size)
+    elif case == "not_r2_only":
+        add_generation(env, "legacy", timedelta(days=2))
+    monkeypatch.setattr(
+        execute, "delete_local", lambda *args: pytest.fail("legacy used local deletion")
+    )
+    original = normalized_inventory([archive])
+    status, events = execute_and_journal(env, value)
+    assert status == (1 if case else 0)
+    assert normalized_inventory([archive]) == original
+    assert (env["root"] / "completed" / "retained").exists()
+    assert len(env["transport"].deletes) == (0 if case else 3)
+    assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+
+
+def test_executor_verifies_only_newest_when_inventory_is_unchanged(env, collected, monkeypatch):
+    value = execution_input(env, make_plan(env, collected))
+    verified = []
+    actual = execute.verify_copy
+
+    def check(destination, *args):
+        verified.append(destination.name)
+        return actual(destination, *args)
+
+    monkeypatch.setattr(execute, "verify_copy", check)
+    status, _ = execute_and_journal(env, value)
+    assert status == 0
+    assert verified == ["sample-11"]
+
+
+@pytest.mark.parametrize("case", ["pinned", "retained", "newest"])
+def test_plan_schema_rejects_protected_target_overlap(env, collected, case):
+    frozen = json.loads(make_plan(env, collected)[0])
+    name = frozen["targets"][0]
+    if case == "pinned":
+        frozen["pins"]["pins"] = [
+            {
+                "generation_id": name,
+                "manifest_sha256": frozen["records"][name]["hashes"]["manifest.json"],
+            }
+        ]
+    elif case == "retained":
+        frozen["retained"] = sorted([*frozen["retained"], name])
+    else:
+        newest = "sample-11"
+        frozen["targets"] = [newest]
+        frozen["retained"] = sorted(set(frozen["records"]) - {newest})
+    with pytest.raises(ValueError):
+        plan.validate_plan(frozen)
+
+
+def test_caller_sanitizes_collector_failure(env, monkeypatch, capsys):
+    def fail(**kwargs):
+        raise OSError("synthetic private exception")
+
+    monkeypatch.setattr(wsl, "collect_inventory", fail)
+    monkeypatch.setattr(wsl, "read_stdin", lambda: collect_input(env))
+    monkeypatch.setattr(wsl, "client_for", env["client"])
+    monkeypatch.setattr(
+        wsl, "supervise", lambda seconds, work, **kwargs: work(time.monotonic() + seconds, None)
+    )
+    assert wsl.main([]) == 1
+    assert capsys.readouterr() == (wsl.STATUSES[1] + "\n", "")
+
+
+def test_local_file_replacement_after_intent_preserves_unexpected_entry(
+    env, collected, monkeypatch
+):
+    value = execution_input(env, make_plan(env, collected))
+    first = collected[1][0]
+    generation_path = env["root"] / "completed" / first
+    actual = execute.Journal.record
+
+    def record(journal, **event):
+        actual(journal, **event)
+        if event.get("event") == "intent" and event.get("action") == "unlink":
+            file = generation_path / event["name"]
+            file.rename(generation_path / "unexpected")
+            file.symlink_to(env["pins"])
+
+    monkeypatch.setattr(execute.Journal, "record", record)
+    status, events = execute_and_journal(env, value)
+    assert status == 2
+    assert (generation_path / "unexpected").exists()
+    assert env["pins"].exists()
+    assert any(
+        event.get("action") == "unlink" and event.get("status") == "not_sent" for event in events
+    )
