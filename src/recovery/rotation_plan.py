@@ -405,7 +405,7 @@ def validate_plan(plan: dict) -> None:
         fields_exact(
             source, "kind", "archive_root", "gate_ref", "evidence_sha256", "correspondence_sha256"
         )
-        require(source["kind"] == LEGACY and execution["max_new_generations"] == 0)
+        require(source["kind"] == LEGACY)
         human_reference(source["gate_ref"])
         pattern(source["correspondence_sha256"], HEX)
         separate(lexical(source["archive_root"]), Path(plan["bindings"]["recovery_root"]))

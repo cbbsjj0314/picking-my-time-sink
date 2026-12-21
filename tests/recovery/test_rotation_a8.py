@@ -758,13 +758,13 @@ def legacy_input(env):
     return config, archive
 
 
-def build_legacy(env):
+def build_legacy(env, *, max_new_generations=0):
     evidence = env["parent"] / "legacy-check" / "verification.json"
     return plan.build_legacy_plan(
         evidence_json=evidence.read_bytes(),
         bindings=env["bindings"],
         pins=PINS,
-        execution=EXECUTION | {"max_new_generations": 0},
+        execution=EXECUTION | {"max_new_generations": max_new_generations},
         targets=["legacy"],
     )
 
@@ -823,6 +823,181 @@ def test_legacy_executor_checks_archive_and_never_unlinks_local(
     assert (env["root"] / "completed" / "retained").exists()
     assert len(env["transport"].deletes) == (0 if case else 3)
     assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+
+
+def test_legacy_executor_verifies_every_both_addition_and_newest_before_lock(
+    env, legacy_input, monkeypatch
+):
+    config, archive = legacy_input
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    frozen = build_legacy(env, max_new_generations=2)
+    value = execution_input(env, frozen, mode="legacy")
+    for name in ("added-01", "added-02"):
+        add_generation(env, name, timedelta(minutes=15))
+    approved = json.loads(frozen[0])
+    assert approved["retained"] == ["retained"]
+    assert approved["targets"] == ["legacy"]
+    assert approved["execution"]["max_new_generations"] == 2
+
+    local_files = [
+        *archive.iterdir(),
+        *(path for path in (env["root"] / "completed").glob("*/*") if path.is_file()),
+    ]
+    original = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in local_files}
+    remote = {
+        key: data
+        for key, data in env["transport"].objects.items()
+        if not key.startswith(f"{PREFIX}legacy/")
+    }
+    verified = []
+    verify_copy = execute.verify_copy
+    acquire = RecoveryRunLock.acquire
+
+    def verify(destination, *args):
+        result = verify_copy(destination, *args)
+        verified.append(destination.name)
+        return result
+
+    def acquire_after_verification(lock):
+        assert verified == ["added-01", "added-02", "retained"]
+        return acquire(lock)
+
+    monkeypatch.setattr(execute, "verify_copy", verify)
+    monkeypatch.setattr(RecoveryRunLock, "acquire", acquire_after_verification)
+    status, events = execute_and_journal(env, value)
+    assert status == 0
+    assert env["transport"].objects == remote
+    assert original == {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in local_files}
+    assert not any(event.get("action") in {"unlink", "rmdir"} for event in events)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_local",
+        "missing_remote",
+        "changed_local",
+        "changed_remote",
+        "partial",
+        "local_only",
+        "r2_only",
+        "unexpected",
+        "size_mismatch",
+        "limit",
+        "normalized",
+        "pins",
+    ],
+)
+def test_legacy_executor_rejects_unapproved_inventory_before_verification(
+    env, legacy_input, monkeypatch, case
+):
+    config, _ = legacy_input
+    objects = env["transport"].objects
+    if case == "normalized":
+        partial = add_generation(env, "existing-partial", timedelta(minutes=30))
+        manifest_key = f"{PREFIX}existing-partial/manifest.json"
+        del objects[manifest_key]
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    value = execution_input(env, build_legacy(env, max_new_generations=1), mode="legacy")
+    if case == "missing_local":
+        (env["root"] / "completed" / "retained").rename(env["root"] / "gone")
+    elif case == "missing_remote":
+        del objects[f"{PREFIX}legacy/manifest.json"]
+    elif case == "changed_local":
+        artifact = env["root"] / "completed" / "retained" / "appdb.dump"
+        artifact.write_bytes(b"!" * artifact.stat().st_size)
+    elif case == "changed_remote":
+        dump_key = f"{PREFIX}legacy/appdb.dump"
+        objects[dump_key] = b"!" * len(objects[dump_key])
+    elif case == "unexpected":
+        add_generation(env, "added", timedelta(minutes=2))
+        objects[f"{PREFIX}added/extra.dump"] = b"unexpected"
+    elif case == "normalized":
+        objects[manifest_key] = (partial / "manifest.json").read_bytes()
+    elif case == "pins":
+        private(env["pins"], runtime.canonical(PINS | {"authority_ref": APPROVAL + "9"}))
+    else:
+        added = add_generation(env, "added", timedelta(minutes=2))
+        if case == "partial":
+            del objects[f"{PREFIX}added/manifest.json"]
+        elif case == "local_only":
+            for path in added.iterdir():
+                del objects[f"{PREFIX}added/{path.name}"]
+        elif case == "r2_only":
+            added.rename(env["root"] / "outside-completed")
+        elif case == "size_mismatch":
+            objects[f"{PREFIX}added/appdb.dump"] += b"!"
+        else:
+            add_generation(env, "over-limit", timedelta(minutes=2))
+    monkeypatch.setattr(
+        execute, "verify_backup", lambda *args: pytest.fail("unapproved inventory verified")
+    )
+    status, _ = execute_and_journal(env, value)
+    assert status == 1
+    assert env["transport"].deletes == []
+
+
+@pytest.mark.parametrize("case", ["added_a1", "added_a2", "newest_a2", "newest_rpo"])
+def test_legacy_executor_requires_added_and_newest_backup_health(
+    env, legacy_input, monkeypatch, case
+):
+    config, _ = legacy_input
+    transport = env["transport"]
+    if case == "newest_a2":
+        # Gate L1 verifies the legacy target, so a corrupt retained copy can exist at freeze time.
+        key = f"{PREFIX}retained/appdb.dump"
+        transport.objects[key] = b"!" * len(transport.objects[key])
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    value = execution_input(env, build_legacy(env, max_new_generations=1), mode="legacy")
+    added = add_generation(env, "added-older", timedelta(minutes=20))
+    if case == "added_a1":
+        dump = added / "appdb.dump"
+        dump.write_bytes(b"!" * dump.stat().st_size)
+    elif case == "added_a2":
+        key = f"{PREFIX}added-older/appdb.dump"
+        transport.objects[key] = b"!" * len(transport.objects[key])
+    elif case == "newest_rpo":
+        monkeypatch.setattr(execute, "datetime", _LaterClock)
+    monkeypatch.setattr(
+        RecoveryRunLock, "acquire", lambda *args: pytest.fail("lock taken on unhealthy backup")
+    )
+    status, _ = execute_and_journal(env, value)
+    assert status == 1
+    assert transport.deletes == []
+
+
+@pytest.mark.parametrize("case", ["new_at_lock", "changed_at_lock", "new_before_delete"])
+def test_legacy_executor_rejects_drift_after_successful_verification(
+    env, legacy_input, monkeypatch, case
+):
+    config, _ = legacy_input
+    assert legacy.verify_legacy(config, make_client=env["client"]) == (1, 0)
+    value = execution_input(env, build_legacy(env, max_new_generations=2), mode="legacy")
+    add_generation(env, "verified-addition", timedelta(minutes=2))
+    if case == "new_before_delete":
+        delete_targets = execute.delete_targets
+
+        def drift_before_delete(*args):
+            add_generation(env, "unverified-addition", timedelta(minutes=1))
+            return delete_targets(*args)
+
+        monkeypatch.setattr(execute, "delete_targets", drift_before_delete)
+    else:
+        acquire = RecoveryRunLock.acquire
+
+        def drift_after_lock(lock):
+            fd = acquire(lock)
+            if case == "new_at_lock":
+                add_generation(env, "unverified-addition", timedelta(minutes=1))
+            else:
+                artifact = env["root"] / "completed" / "verified-addition" / "appdb.dump"
+                artifact.write_bytes(b"!" * artifact.stat().st_size)
+            return fd
+
+        monkeypatch.setattr(RecoveryRunLock, "acquire", drift_after_lock)
+    status, _ = execute_and_journal(env, value)
+    assert status == 1
+    assert env["transport"].deletes == []
 
 
 def test_executor_verifies_only_newest_when_inventory_is_unchanged(env, collected, monkeypatch):

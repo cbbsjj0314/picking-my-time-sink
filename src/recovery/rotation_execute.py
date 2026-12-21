@@ -20,6 +20,7 @@ from recovery.rotation_inventory import (
     observe,
     read_manifests,
     remote_groups,
+    validate_inventory,
     verify_copy,
 )
 from recovery.rotation_once import output_budget
@@ -192,16 +193,23 @@ def current_pins(value: dict, expected: dict) -> dict:
     return pins
 
 
-def compare_inventory(plan: dict, current: dict) -> set[str]:
+def compare_inventory(plan: dict, current: dict, limits) -> set[str]:
     old = plan["state"]
     require(old["root"] == current["root"] and old["completed"] == current["completed"])
-    if plan["mode"] == "legacy":
-        require(current == old)
-        return set()
     for side in ("local", "remote"):
         require(all(current[side].get(key) == item for key, item in old[side].items()))
     added = set(current["local"]) - set(old["local"])
     require(len(added) <= plan["execution"]["max_new_generations"])
+    if plan["mode"] == "legacy":
+        # The frozen inventory can include R2-only generations. Require BOTH for the delta.
+        additions = {
+            **current,
+            "local": {name: current["local"][name] for name in added},
+            "remote": {
+                key: item for key, item in current["remote"].items() if key not in old["remote"]
+            },
+        }
+        validate_inventory(additions, limits, normal=True)
     return added
 
 
@@ -423,7 +431,7 @@ def preflight_and_delete(
 ):
     current_pins(value, plan["pins"])
     observed = observe(root, reader, limits, normal=plan["mode"] == "normal")
-    added = compare_inventory(plan, observed)
+    added = compare_inventory(plan, observed, limits)
     manifests = read_manifests(root, observed, limits)
     for pin in plan["pins"]["pins"]:
         name = pin["generation_id"]
