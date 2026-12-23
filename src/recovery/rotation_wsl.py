@@ -74,7 +74,7 @@ def run_collection(value: dict, *, collector=None, make_client=None, deadline=No
             limits = limits_from(runtime["limits"])
             check_capacity(parent, limits)
             schedule_window(runtime["schedule"], remaining(deadline))
-            client = (make_client or client_for)(config, runtime, deadline)
+            client = (make_client or client_for)(config, runtime, deadline, value["attempt_id"])
             authority = CollectionAuthority(
                 handoff_ref=value["gate_ref"],
                 target_ref="sha256:" + digest(canonical(bindings)),

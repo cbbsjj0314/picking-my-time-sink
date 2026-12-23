@@ -140,7 +140,7 @@ def verify_legacy(value: dict, *, make_client=None, deadline=None) -> tuple[int,
         config = credentials(Path(runtime["reader_env"]), runtime["uid"], bindings["target"])
         check_capacity(parent, limits, capture_count=len(targets))
         schedule_window(runtime["schedule"], remaining(deadline))
-        reader = (make_client or client_for)(config, runtime, deadline)
+        reader = (make_client or client_for)(config, runtime, deadline, value["attempt_id"])
         state = observe(root, reader, limits, normal=False)
         remote = remote_groups(state["remote"], limits)
         accepted, excluded = {}, []

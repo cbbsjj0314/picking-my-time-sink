@@ -290,6 +290,17 @@ Region은 `auto`를 사용한다. 운영자는 provider-enforced reader 범위�
 
 Supervisor는 fork 전에 `SIGCHLD`를 default로 복원한다. Linux worker는 parent가 종료되면 `SIGKILL`을 받도록 설정한 뒤 parent PID를 다시 확인한다. Supervisor는 `SIGTERM`, `SIGINT`, `SIGHUP`에서 worker를 종료하고 회수를 확인한다. 정상 종료와 유효한 결과를 모두 확인해야 완료로 보고한다. Fork 이후 monitoring 또는 회수 상태가 불명확하면 해당 tool의 unknown 상태로 보고한다.
 
+### A8 transport retry
+
+A8 전용 client는 같은 LIST page 또는 같은 GET object를 2초, 5초 대기 후 최대 두 번 재시도한다. 최초 요청을 포함해 요청당 최대 세 번이다. DELETE, publish, collector 전체와 executor 전체는 재시도하지 않는다.
+
+- 기록·임시 파일 생성·배치·정리 오류는 예외 체인에 통신 오류가 있어도 재시도하지 않는다. 그다음 `__cause__`와 `__context__`에서 `HTTPError`를 찾으면 HTTP 429, 500, 502, 503, 504만 재시도한다. HTTP 오류가 없으면 `URLError.reason`을 포함해 `RemoteDisconnected`, `IncompleteRead`, `ConnectionError` 계열, `TimeoutError`, `SSLEOFError`, `EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`만 허용한다. 인증서, local I/O, 크기 초과, XML·metadata·checksum 검증 실패와 미분류 오류는 재시도하지 않는다. 각 시도는 이전 예외 처리 밖에서 시작한다.
+- LIST를 포함한 HTTP GET 오류 응답은 request 제한 시간 안에 본문을 읽지 않고 닫는다. 빈 본문과 원래 상태 코드를 전달한다. 각 read 결과가 요청 크기와 남은 `Content-Length` 중 작은 값보다 짧으면 `IncompleteRead`로 처리한다. 단, 이미 받은 byte 수가 상한을 초과했으면 크기 초과로 중단한다. 길이를 모르면 기존 검증을 적용한다.
+- `get_file`은 목적지가 이미 있으면 요청 전에 거부한다. 시도마다 목적지와 같은 directory 아래 새 private directory에 처음부터 받는다. 성공하면 `os.link`로 덮어쓰기 없이 배치하고 임시 이름을 지워 최종 link 수를 1로 유지한다. 실패해도 해당 시도의 임시 파일과 directory만 정리한다. 강제 종료 시 private 임시 항목이 남을 수 있으며 기존 UNKNOWN 판정과 evidence 보존 규칙을 따른다.
+- 응답 처리가 끝나기 전의 request timeout은 재시도할 수 있다. LIST를 포함한 GET 응답을 잘림 없이 정상 처리한 뒤 정리 중에 요청 시간만 만료되면, 기존 실행 상한이 복원되고 유효한 경우에만 재요청 없이 공용 client의 검증을 계속한다. 중첩된 만료에 원래 오류나 종료 예외가 있으면 이를 보존한다. Transport와 재시도 loop는 가장 이른 execution 또는 lock deadline을 연장 없이 유지한다. 이 상한이 만료되면 원래 오류나 request timeout에 우선해 중단한다. 각 시도 전과 대기 전후에 상한을 확인한다. 대기도 기존 상한에 포함하며 종료 signal은 재시도하지 않는다.
+- `private_parent/<attempt_id>.retries.jsonl`이 이미 있으면 요청 전에 거부한다. 첫 재시도 때 attempt directory 밖에 `0600`으로 배타 생성한다. 재시도 직전에 `utc`, `operation`, `classification`만 한 줄씩 추가하고 매번 fsync한다. 1 MiB 상한에 도달하면 기록 실패로 처리한다. 기록 또는 정리에 한 번이라도 실패하면 해당 client는 이후 LIST와 GET을 보내지 않고 executor는 새 DELETE 없이 중단한다.
+- 기록 직후 중단되면 줄 수가 실제 재시도 수보다 많을 수 있다. 파일이 없으면 재시도 요청이 없었다. 용량 계산에 기록용 1 MiB와 inode 하나, 임시 directory용 block과 inode 각 하나를 추가한다. 동시에 유지하는 부분 파일은 하나다.
+
 ### Gate L1 — PARTIAL 정상화와 legacy verification
 
 `recovery.rotation_legacy`의 `offline` mode는 `mode`, `r2_inventory`, `archive_inventory`, `output`, `max_input_bytes`를 받는다. 승인 문서는 원본 inventory의 schema를 확정하지 않는다. 운영자는 보존한 R2 export와 archive inventory에서 다음 normalized JSON을 private으로 준비하고 원본과 대조한다.
@@ -340,7 +351,7 @@ Executor는 lock 전에 원본 evidence와 승인된 target subset으로 canonic
 - Lock 이전에 exact plan digest, identity, bindings, pins, credentials, capacity, schedule을 검증한다. 두 mode 모두 기존 local generation과 R2 object identity가 일치해야 한다. 새 generation은 상한 내의 BOTH이며 양쪽의 exact three-file set과 size가 일치해야 한다. 새 generation 모두와 실제 newest completed generation을 reader로 A1/A2 검증하고, newest의 manifest `created_at_utc`에서 6시간 RPO를 확인한다. 승인된 target 및 retained set을 유지한다.
 - Legacy는 각 대상이 여전히 R2-only인지 확인하고 archive file set, identity, size와 SHA-256을 다시 확인한다. Local recovery files와 archive 원본을 보존한다.
 - Nonblocking lock을 잡은 뒤 payload verification을 반복하지 않고 complete inventory, pin authority, archive 및 앞서 검증한 모든 identity를 다시 관찰한다. Inventory는 검증한 preflight 관찰과 정확히 일치해야 하며 삭제 단계에서는 executor가 확인한 승인된 삭제만 반영한다.
-- Approved targets만 oldest-first로 처리한다. 각 R2 DELETE 전에 전체 recovery prefix의 complete paginated LIST와 local metadata를 exact expected inventory에 대조하고 lock, deadline, schedule, pins 및 RPO를 재확인한다. 각 요청 후 complete LIST에서 대상 key가 사라진 것을 확인하고 expected inventory를 갱신한다. 자체 삭제 중 생기는 intermediate state는 exact comparison으로 확인한다. 정상 plan은 해당 generation의 모든 R2 key가 사라지고 retained generations와 remaining targets를 포함한 local inventory가 일치한 뒤 local files를 개별 unlink하고 generation directory를 제거한다. Prefix delete, recursive delete, automatic retry, repair 및 resume는 없다.
+- Approved targets만 oldest-first로 처리한다. 각 R2 DELETE 전에 전체 recovery prefix의 complete paginated LIST와 local metadata를 exact expected inventory에 대조하고 lock, deadline, schedule, pins 및 RPO를 재확인한다. 각 요청 후 complete LIST에서 대상 key가 사라진 것을 확인하고 expected inventory를 갱신한다. 자체 삭제 중 생기는 intermediate state는 exact comparison으로 확인한다. 정상 plan은 해당 generation의 모든 R2 key가 사라지고 retained generations와 remaining targets를 포함한 local inventory가 일치한 뒤 local files를 개별 unlink하고 generation directory를 제거한다. Prefix delete, recursive delete, repair 및 resume는 없다. DELETE와 executor 전체는 자동 재시도하지 않는다. LIST와 GET에는 [A8 transport retry](#a8-transport-retry)를 적용한다.
 - Shared lock은 cooperating backup process를 조정한다. 최종 관찰과 unconditional DELETE 사이에도 외부 writer가 object를 바꿀 수 있다. 운영자는 실행 window에서 다른 writer가 없음을 확인한다.
 
 | Exit | Operator output | Meaning |
