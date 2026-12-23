@@ -493,7 +493,8 @@ def bounded_transport(request_seconds: int, deadline: float):
                 raise
             remaining(outer)
             failure = alarm.__context__
-            if not is_get or failure is None:
+            # A pending SIGALRM can interrupt teardown of the same request timeout.
+            if not is_get or failure is None or isinstance(failure, DeadlineExpired):
                 raise TimeoutError("recovery request timed out") from None
 
         # Re-raise outside the alarm handler to preserve the original HTTP cause/context.

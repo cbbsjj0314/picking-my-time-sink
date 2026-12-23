@@ -530,7 +530,10 @@ def test_alarm_during_download_failure(server, env, tmp_path, monkeypatch, case)
         assert failure.value.__cause__.errno == case
 
 
-@pytest.mark.parametrize("case", ["certificate", "unknown", "connection", "wrapped", 403, 503])
+@pytest.mark.parametrize(
+    "case",
+    ["certificate", "unknown", "connection", "wrapped", 403, 503, KeyboardInterrupt, SystemExit],
+)
 def test_alarm_during_open_failure(server, env, monkeypatch, case):
     build = runtime.build_opener
     if isinstance(case, int):
@@ -551,8 +554,10 @@ def test_alarm_during_open_failure(server, env, monkeypatch, case):
                     raise ValueError("unclassified")
                 if case == "wrapped":
                     raise TimeoutError() from HTTPError("", 403, "", {}, None)
+                if case in (KeyboardInterrupt, SystemExit):
+                    raise case()
                 raise ConnectionResetError()
-            except Exception as exc:
+            except (Exception, KeyboardInterrupt, SystemExit) as exc:
                 if isinstance(exc, HTTPError):
                     exc.close()
                 wait_for_request_alarm()
@@ -573,6 +578,8 @@ def test_alarm_during_open_failure(server, env, monkeypatch, case):
             "unknown": ValueError,
             "wrapped": TimeoutError,
             403: S3CompatibleObjectStoreError,
+            KeyboardInterrupt: KeyboardInterrupt,
+            SystemExit: SystemExit,
         }
         with pytest.raises(expected[case]):
             client.get_bytes(object_key="item")
@@ -580,9 +587,12 @@ def test_alarm_during_open_failure(server, env, monkeypatch, case):
 
 
 @pytest.mark.parametrize("scope", ["execution", "lock"])
-@pytest.mark.parametrize("case", ["retry", "expired", "expired-terminal"])
+@pytest.mark.parametrize(
+    "case", ["retry", "expired", "expired-terminal", "nested-retry", "nested-expired"]
+)
 def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
-    expire = case != "retry"
+    nested = case.startswith("nested-")
+    expire = case not in ("retry", "nested-retry")
     if case == "expired-terminal":
         server.fault = sequence(403)
     execution = time.monotonic() + 30
@@ -593,9 +603,17 @@ def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
     offset = 0
     snapshots = []
 
+    def monotonic():
+        # Expire the request at deadline_at's post-response remaining() check.
+        if nested and server.calls and not offset:
+            return time.monotonic() + 3
+        return time.monotonic() + offset
+
     def disarm(which, seconds):
         nonlocal offset
         if seconds == 0 and not offset:
+            if nested:
+                assert isinstance(sys.exception(), runtime.DeadlineExpired)
             # Advance past the request (or enclosing) deadline exactly at teardown.
             offset = outer - time.monotonic() + 1 if expire else 3
             signal.raise_signal(signal.SIGALRM)
@@ -613,9 +631,7 @@ def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
         server.waits.append(delay)
         snapshot(outer)
 
-    monkeypatch.setattr(
-        runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset, sleep=wait)
-    )
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=monotonic, sleep=wait))
     monkeypatch.setattr(signal, "setitimer", disarm)
     expected = pytest.raises(runtime.DeadlineExpired) if expire else nullcontext()
     with expected, runtime.deadline_at(execution):
