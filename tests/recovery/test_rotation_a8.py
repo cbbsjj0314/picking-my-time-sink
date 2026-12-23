@@ -1242,7 +1242,7 @@ def test_legacy_capacity_counts_captures_beyond_local_entry_limit(env, legacy_in
     config["runtime"]["limits"]["max_local_entries"] = 3
     limits = runtime.limits_from(config["runtime"]["limits"])
     _, nodes = runtime.capacity_required(limits, 4096)
-    capacity = SimpleNamespace(f_frsize=4096, f_bavail=10**9, f_favail=nodes + 1)
+    capacity = SimpleNamespace(f_frsize=4096, f_bavail=10**9, f_favail=nodes + 3)
     monkeypatch.setattr(os, "fstatvfs", lambda fd: capacity)
     with pytest.raises(ValueError):
         legacy.verify_legacy(config, make_client=env["client"])

@@ -543,8 +543,10 @@ def run_execution(value: dict, *, make_client=None, deadline=None, watchdog=None
             require(config.access_key_id != writer_config.access_key_id)
             check_capacity(parent, limits)
             schedule_window(runtime["schedule"], remaining(deadline))
-            reader = (make_client or client_for)(config, runtime, deadline)
-            writer = (make_client or client_for)(writer_config, runtime, deadline)
+            reader = (make_client or client_for)(config, runtime, deadline, value["attempt_id"])
+            writer = (make_client or client_for)(
+                writer_config, runtime, deadline, value["attempt_id"]
+            )
             journal = Journal(parent / value["attempt_id"])
             with private_workspace(parent), journal:
                 journal.record(

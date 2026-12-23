@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
 import re
 import select
 import signal
+import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -17,7 +20,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, fields
 from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead, RemoteDisconnected
+from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, build_opener
 
 from recovery.postgres_artifact import _parse_utc_timestamp
@@ -33,6 +39,7 @@ from recovery.rotation_dryrun import MilestonePin, PinSnapshot
 from recovery.rotation_once import _ancestors, _run, _trusted, capacity_required
 from steam.ingest.s3_compat import S3CompatibleObjectStoreClient
 
+RETRY_LOG_BYTES = 1024 * 1024
 INPUT_BYTES = 65536
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -346,6 +353,9 @@ def check_capacity(parent: Path, limits: CollectionLimits, *, capture_count: int
         capacity = os.fstatvfs(fd)
     block = capacity.f_frsize
     needed, nodes = capacity_required(limits, block)
+    # Reserve the retry log and one concurrent private download directory.
+    needed += RETRY_LOG_BYTES + block
+    nodes += 2
     # Legacy captures can outnumber local entries. Each extra capture has four nodes.
     extra_nodes = 1 + 4 * max(0, capture_count - limits.max_local_entries)
     require(capacity.f_bavail * block >= needed + extra_nodes * block)
@@ -363,12 +373,20 @@ def _alarm(_signum, _frame) -> None:
     raise DeadlineExpired()
 
 
+# ITIMER_REAL and its handler belong to the single-threaded worker.
+_active_deadline = float("inf")
+
+
 @contextmanager
 def deadline_at(deadline: float) -> Iterator[None]:
+    global _active_deadline
+    previous_deadline = _active_deadline
+    deadline = min(previous_deadline, deadline)
     previous_handler = signal.signal(signal.SIGALRM, _alarm)
     previous_timer = signal.getitimer(signal.ITIMER_REAL)[0]
     started = time.monotonic()
     try:
+        _active_deadline = deadline
         seconds = remaining(deadline)
         signal.setitimer(
             signal.ITIMER_REAL, min(previous_timer, seconds) if previous_timer else seconds
@@ -379,8 +397,9 @@ def deadline_at(deadline: float) -> Iterator[None]:
         elapsed = time.monotonic() - started
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous_handler)
-        if previous_timer:
-            signal.setitimer(signal.ITIMER_REAL, max(0.000001, previous_timer - elapsed))
+        _active_deadline = previous_deadline
+        if previous_timer > elapsed:
+            signal.setitimer(signal.ITIMER_REAL, previous_timer - elapsed)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -388,30 +407,213 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class _GetResponse:
+    def __init__(self, response):
+        self.response = response
+        self.status = response.status
+        self.read_error = None
+
+    def read(self, size=-1):
+        # HTTPResponse.length tracks the remaining framed bytes, including across chunks.
+        length = self.response.length
+        try:
+            data = self.response.read() if size < 0 else self.response.read(size)
+            if length is not None:
+                expected = length if size < 0 else min(size, length)
+                if len(data) < expected:
+                    raise IncompleteRead(data, expected - len(data))
+            return data
+        except OSError as exc:
+            self.read_error = exc
+            raise
+
+
+class _LocalFailure(Exception):
+    """Local failures must never inherit retry eligibility from a network exception."""
+
+
 def bounded_transport(request_seconds: int, deadline: float):
     @contextmanager
     def transport(request, *, context):
-        request_deadline = min(deadline, time.monotonic() + request_seconds)
+        outer = min(deadline, _active_deadline)
+        request_deadline = min(outer, time.monotonic() + request_seconds)
         try:
             with deadline_at(request_deadline):
                 opener = build_opener(
                     ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context)
                 )
-                with opener.open(request, timeout=remaining(request_deadline)) as response:
-                    if request.get_method() == "GET":
-                        require(response.status == 200)
-                    yield response
+                is_get = request.get_method() == "GET"
+                try:
+                    response = opener.open(request, timeout=remaining(request_deadline))
+                except HTTPError as exc:
+                    if not is_get:
+                        raise
+                    # The shared client reads error bodies after leaving this deadline.
+                    exc.close()
+                    raise HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO()) from None
+                with response:
+                    if not is_get:
+                        yield response
+                        return
+                    require(response.status == 200)
+                    checked = _GetResponse(response)
+                    try:
+                        yield checked
+                    except OSError as exc:
+                        # get_file opens, writes and closes the destination inside this block.
+                        if exc is not checked.read_error:
+                            raise _LocalFailure() from exc
+                        raise
         except DeadlineExpired:
-            remaining(deadline)
+            if request_deadline == outer:
+                raise
+            remaining(outer)
             raise TimeoutError("recovery request timed out") from None
 
     return transport
 
 
-def client_for(config, runtime: dict, deadline: float):
-    return S3CompatibleObjectStoreClient(
-        config, transport=bounded_transport(runtime["request_seconds"], deadline)
-    )
+def _classification(error: Exception) -> str | None:
+    pending = [error]
+    seen = set()
+    status = None
+    transient = None
+    while pending:
+        exc = pending.pop()
+        if id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, _LocalFailure):
+            return None
+        if isinstance(exc, HTTPError):
+            if status is None:
+                status = exc.code
+        elif isinstance(exc, URLError):
+            if isinstance(exc.reason, BaseException):
+                pending.append(exc.reason)
+        elif isinstance(
+            exc,
+            RemoteDisconnected | IncompleteRead | ConnectionError | TimeoutError | ssl.SSLEOFError,
+        ):
+            transient = "connection"
+        elif isinstance(exc, OSError) and exc.errno in (
+            socket.EAI_AGAIN,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.ENETDOWN,
+        ):
+            transient = "network"
+        pending.extend(cause for cause in (exc.__context__, exc.__cause__) if cause is not None)
+    if status is not None:
+        return f"http_{status}" if status in (429, 500, 502, 503, 504) else None
+    return transient
+
+
+def _require_absent(path: Path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError()
+
+
+class _A8Client(S3CompatibleObjectStoreClient):
+    def __init__(self, config, runtime, deadline, log_path):
+        super().__init__(config, transport=bounded_transport(runtime["request_seconds"], deadline))
+        self.deadline = deadline
+        self.log_path = log_path
+        self.log_identity = None
+        self.failed = False
+        with self._local_io():
+            _require_absent(log_path)
+
+    def _record(self, operation, classification):
+        record = {
+            "utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "operation": operation,
+            "classification": classification,
+        }
+        line = canonical(record) + b"\n"
+        with _directory(self.log_path.parent) as parent:
+            flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+            if self.log_identity is None:
+                flags |= os.O_CREAT | os.O_EXCL
+            fd = os.open(self.log_path.name, flags, 0o600, dir_fd=parent)
+            with os.fdopen(fd, "ab", buffering=0) as output:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600)
+                require(info.st_nlink == 1 and info.st_size + len(line) < RETRY_LOG_BYTES)
+                if self.log_identity is not None:
+                    require(_identity(info) == self.log_identity)
+                require(output.write(line) == len(line))
+                os.fsync(fd)
+                self.log_identity = _identity(os.fstat(fd))
+            os.fsync(parent)
+
+    @contextmanager
+    def _local_io(self, *, fatal=False):
+        try:
+            yield
+        except Exception as exc:
+            if fatal:
+                self.failed = True
+            raise _LocalFailure() from exc
+
+    def _retry(self, operation, request):
+        deadline = min(self.deadline, _active_deadline)
+        if self.failed:
+            raise _LocalFailure()
+        delays = iter((2, 5))
+        while True:
+            remaining(deadline)
+            try:
+                return request()
+            except Exception as exc:
+                remaining(deadline)
+                classification = _classification(exc)
+                delay = next(delays, None)
+                if classification is None or delay is None:
+                    raise
+
+            # Keep the previous exception out of the next attempt's context.
+            time.sleep(min(delay, remaining(deadline)))
+            remaining(deadline)
+            with self._local_io(fatal=True):
+                self._record(operation, classification)
+
+    def list_objects_v2_page(self, **kwargs):
+        page = super().list_objects_v2_page
+        return self._retry("LIST", lambda: page(**kwargs))
+
+    def get_bytes(self, **kwargs):
+        get = super().get_bytes
+        return self._retry("GET", lambda: get(**kwargs))
+
+    def get_file(self, *, destination_path, **kwargs):
+        get = super().get_file
+
+        def download():
+            with self._local_io():
+                _require_absent(destination_path)
+                directory = Path(tempfile.mkdtemp(dir=destination_path.parent))
+                partial = directory / "partial"
+            try:
+                get(destination_path=partial, **kwargs)
+                with self._local_io():
+                    os.link(partial, destination_path)
+            finally:
+                with self._local_io(fatal=True):
+                    partial.unlink(missing_ok=True)
+                    directory.rmdir()
+            with self._local_io():
+                require(destination_path.lstat().st_nlink == 1)
+
+        self._retry("GET", download)
+
+
+def client_for(config, runtime: dict, deadline: float, attempt_id: str):
+    path = Path(runtime["private_parent"]) / f"{attempt_id}.retries.jsonl"
+    return _A8Client(config, runtime, deadline, path)
 
 
 @contextmanager
