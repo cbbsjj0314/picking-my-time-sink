@@ -383,23 +383,32 @@ def deadline_at(deadline: float) -> Iterator[None]:
     previous_deadline = _active_deadline
     deadline = min(previous_deadline, deadline)
     previous_handler = signal.signal(signal.SIGALRM, _alarm)
-    previous_timer = signal.getitimer(signal.ITIMER_REAL)[0]
     started = time.monotonic()
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)[0]
+    restore_at = previous_deadline
+    if previous_timer:
+        restore_at = min(restore_at, started + previous_timer)
+
+    def restore():
+        global _active_deadline
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        _active_deadline = previous_deadline
+        signal.signal(signal.SIGALRM, previous_handler)
+        if restore_at != float("inf"):
+            signal.setitimer(signal.ITIMER_REAL, max(0, restore_at - time.monotonic()))
+
     try:
         _active_deadline = deadline
-        seconds = remaining(deadline)
-        signal.setitimer(
-            signal.ITIMER_REAL, min(previous_timer, seconds) if previous_timer else seconds
-        )
+        signal.setitimer(signal.ITIMER_REAL, remaining(min(deadline, restore_at)))
         yield
         remaining(deadline)
     finally:
-        elapsed = time.monotonic() - started
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_handler)
-        _active_deadline = previous_deadline
-        if previous_timer > elapsed:
-            signal.setitimer(signal.ITIMER_REAL, previous_timer - elapsed)
+        try:
+            restore()
+        except DeadlineExpired:
+            # A one-shot alarm can arrive during teardown, even before disarming.
+            restore()
+            raise
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -412,8 +421,11 @@ class _GetResponse:
         self.response = response
         self.status = response.status
         self.read_error = None
+        self.incomplete = None
 
     def read(self, size=-1):
+        if self.incomplete is not None:
+            return b""
         # HTTPResponse.length tracks the remaining framed bytes, including across chunks.
         length = self.response.length
         try:
@@ -421,8 +433,12 @@ class _GetResponse:
             if length is not None:
                 expected = length if size < 0 else min(size, length)
                 if len(data) < expected:
-                    raise IncompleteRead(data, expected - len(data))
+                    # Let the shared client enforce its byte limit on this chunk first.
+                    self.incomplete = IncompleteRead(data, expected - len(data))
             return data
+        except DeadlineExpired as alarm:
+            self.read_error = alarm.__context__
+            raise
         except OSError as exc:
             self.read_error = exc
             raise
@@ -432,25 +448,30 @@ class _LocalFailure(Exception):
     """Local failures must never inherit retry eligibility from a network exception."""
 
 
+def _empty_http_error(exc: HTTPError) -> HTTPError:
+    # The shared client reads error bodies after leaving this deadline.
+    exc.close()
+    return HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO())
+
+
 def bounded_transport(request_seconds: int, deadline: float):
     @contextmanager
     def transport(request, *, context):
         outer = min(deadline, _active_deadline)
         request_deadline = min(outer, time.monotonic() + request_seconds)
+        is_get = request.get_method() == "GET"
+        checked = None
         try:
             with deadline_at(request_deadline):
                 opener = build_opener(
                     ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context)
                 )
-                is_get = request.get_method() == "GET"
                 try:
                     response = opener.open(request, timeout=remaining(request_deadline))
                 except HTTPError as exc:
                     if not is_get:
                         raise
-                    # The shared client reads error bodies after leaving this deadline.
-                    exc.close()
-                    raise HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO()) from None
+                    raise _empty_http_error(exc) from None
                 with response:
                     if not is_get:
                         yield response
@@ -464,11 +485,27 @@ def bounded_transport(request_seconds: int, deadline: float):
                         if exc is not checked.read_error:
                             raise _LocalFailure() from exc
                         raise
-        except DeadlineExpired:
+                    if checked.incomplete is not None:
+                        raise checked.incomplete
+            return
+        except DeadlineExpired as alarm:
             if request_deadline == outer:
                 raise
             remaining(outer)
-            raise TimeoutError("recovery request timed out") from None
+            failure = alarm.__context__
+            if not is_get or failure is None:
+                raise TimeoutError("recovery request timed out") from None
+
+        # Re-raise outside the alarm handler to preserve the original HTTP cause/context.
+        if isinstance(failure, HTTPError):
+            raise _empty_http_error(failure) from failure
+        if (
+            checked is not None
+            and isinstance(failure, OSError)
+            and failure is not checked.read_error
+        ):
+            raise _LocalFailure() from failure
+        raise failure
 
     return transport
 

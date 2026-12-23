@@ -12,10 +12,12 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -85,6 +87,8 @@ def server(env, monkeypatch):
             self.end_headers()
             if event == "short":
                 body = body[: len(body) // 2]
+            if event == "short-second-chunk":
+                body = body[:1_048_578]
             if event == "corrupt":
                 body = b"x" * len(body)
             self.wfile.write(body)
@@ -445,8 +449,6 @@ def test_invalid_list_xml_and_file_limit_are_terminal(server, client, tmp_path):
 
 
 def test_retry_log_and_directory_capacity(env, monkeypatch):
-    from types import SimpleNamespace
-
     block = 4096
     needed, nodes = runtime.capacity_required(a8.LIMITS, block)
     # Existing receipt plus the retry log and a single concurrent directory.
@@ -461,3 +463,192 @@ def test_retry_log_and_directory_capacity(env, monkeypatch):
     capacity.f_favail -= 1
     with pytest.raises(ValueError):
         runtime.check_capacity(env["parent"], a8.LIMITS)
+
+
+@pytest.mark.parametrize("limit", [1_048_577, 5_000_000])
+def test_truncated_file_limit(server, client, tmp_path, limit):
+    server.body = b"x" * 5_000_000
+    directory = tmp_path / "download"
+    directory.mkdir()
+    dest = directory / "output"
+    if limit < len(server.body):
+        server.fault = lambda _: "short-second-chunk"
+        with pytest.raises((S3CompatibleObjectStoreError, runtime.IncompleteRead)) as failure:
+            client.get_file(object_key="item", destination_path=dest, max_bytes=limit)
+        assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+        assert isinstance(failure.value, S3CompatibleObjectStoreError)
+        assert "exceeds" in str(failure.value)
+        assert not list(directory.iterdir())
+    else:
+        server.fault = sequence("short-second-chunk")
+        client.get_file(object_key="item", destination_path=dest, max_bytes=limit)
+        assert dest.read_bytes() == server.body and list(directory.iterdir()) == [dest]
+        assert len(server.calls) == 2 and server.waits == [2]
+
+
+def wait_for_request_alarm():
+    # Let the actual request timer fire while Python is handling the original failure.
+    assert signal.getitimer(signal.ITIMER_REAL)[0] > 0
+    signal.pause()
+    pytest.fail("request alarm did not interrupt the handler")
+
+
+@pytest.mark.parametrize("case", [errno.ENOSPC, errno.ETIMEDOUT, "limit"])
+def test_alarm_during_download_failure(server, env, tmp_path, monkeypatch, case):
+    original_open = Path.open
+
+    @contextmanager
+    def destination(path, mode):
+        with original_open(path, mode) as output:
+            if case != "limit":
+
+                def fail(_):
+                    raise OSError(case, "synthetic")
+
+                output.write = fail
+            try:
+                yield output
+            except (OSError, S3CompatibleObjectStoreError):
+                wait_for_request_alarm()
+
+    monkeypatch.setattr(Path, "open", destination)
+    monkeypatch.setattr(time, "sleep", server.waits.append)
+    client = runtime.client_for(
+        server.config, env["runtime"] | {"request_seconds": 0.3}, time.monotonic() + 10, "test"
+    )
+    dest = tmp_path / "out"
+    expected = S3CompatibleObjectStoreError if case == "limit" else runtime._LocalFailure
+    with pytest.raises(expected) as failure:
+        client.get_file(
+            object_key="item", destination_path=dest, max_bytes=1 if case == "limit" else None
+        )
+    assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+    assert not dest.exists()
+    if case == "limit":
+        assert "exceeds" in str(failure.value)
+    else:
+        assert failure.value.__cause__.errno == case
+
+
+@pytest.mark.parametrize("case", ["certificate", "unknown", "connection", "wrapped", 403, 503])
+def test_alarm_during_open_failure(server, env, monkeypatch, case):
+    build = runtime.build_opener
+    if isinstance(case, int):
+        server.fault = sequence(case)
+
+    def opener(*args):
+        original = build(*args)
+
+        def interrupted(*args, **kwargs):
+            try:
+                response = original.open(*args, **kwargs)
+                if len(server.calls) > 1:
+                    return response
+                response.close()
+                if case == "certificate":
+                    raise URLError(ssl.SSLCertVerificationError())
+                if case == "unknown":
+                    raise ValueError("unclassified")
+                if case == "wrapped":
+                    raise TimeoutError() from HTTPError("", 403, "", {}, None)
+                raise ConnectionResetError()
+            except Exception as exc:
+                if isinstance(exc, HTTPError):
+                    exc.close()
+                wait_for_request_alarm()
+
+        return SimpleNamespace(open=interrupted)
+
+    monkeypatch.setattr(runtime, "build_opener", opener)
+    monkeypatch.setattr(time, "sleep", server.waits.append)
+    client = runtime.client_for(
+        server.config, env["runtime"] | {"request_seconds": 0.3}, time.monotonic() + 10, "test"
+    )
+    if case in ("connection", 503):
+        assert client.get_bytes(object_key="item") == server.body
+        assert len(server.calls) == 2 and server.waits == [2]
+    else:
+        expected = {
+            "certificate": URLError,
+            "unknown": ValueError,
+            "wrapped": TimeoutError,
+            403: S3CompatibleObjectStoreError,
+        }
+        with pytest.raises(expected[case]):
+            client.get_bytes(object_key="item")
+        assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+
+
+@pytest.mark.parametrize("scope", ["execution", "lock"])
+@pytest.mark.parametrize("case", ["retry", "expired", "expired-terminal"])
+def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
+    expire = case != "retry"
+    if case == "expired-terminal":
+        server.fault = sequence(403)
+    execution = time.monotonic() + 30
+    outer = execution if scope == "execution" else execution - 15
+    client = runtime.client_for(server.config, env["runtime"], execution, "test")
+    original_timer = signal.setitimer
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    offset = 0
+    snapshots = []
+
+    def disarm(which, seconds):
+        nonlocal offset
+        if seconds == 0 and not offset:
+            # Advance past the request (or enclosing) deadline exactly at teardown.
+            offset = outer - time.monotonic() + 1 if expire else 3
+            signal.raise_signal(signal.SIGALRM)
+        return original_timer(which, seconds)
+
+    def snapshot(deadline):
+        assert runtime._active_deadline == deadline
+        assert signal.getsignal(signal.SIGALRM) is runtime._alarm
+        timer = signal.getitimer(signal.ITIMER_REAL)[0]
+        assert timer > 0
+        assert runtime.time.monotonic() + timer == pytest.approx(deadline, abs=0.05)
+        snapshots.append(timer)
+
+    def wait(delay):
+        server.waits.append(delay)
+        snapshot(outer)
+
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset, sleep=wait)
+    )
+    monkeypatch.setattr(signal, "setitimer", disarm)
+    expected = pytest.raises(runtime.DeadlineExpired) if expire else nullcontext()
+    with expected, runtime.deadline_at(execution):
+        with runtime.deadline_at(outer) if scope == "lock" else nullcontext():
+            if expire:
+                with pytest.raises(runtime.DeadlineExpired):
+                    client.get_bytes(object_key="item")
+                assert runtime._active_deadline == outer
+                assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+                assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+            else:
+                assert client.get_bytes(object_key="item") == server.body
+                snapshot(outer)
+                assert len(snapshots) == 2 and server.waits == [2] and len(server.calls) == 2
+        if scope == "lock":
+            snapshot(execution)
+    assert signal.getsignal(signal.SIGALRM) == previous_handler
+    assert signal.getitimer(signal.ITIMER_REAL)[0] == 0
+
+
+def test_unlink_after_link_failure_stops_client(server, client, tmp_path, monkeypatch):
+    dest = tmp_path / "output"
+
+    def fail(path, **kwargs):
+        assert path != dest and dest.samefile(path)
+        raise OSError(errno.EIO, "synthetic")
+
+    monkeypatch.setattr(Path, "unlink", fail)
+    with pytest.raises(runtime._LocalFailure):
+        client.get_file(object_key="item", destination_path=dest)
+    assert dest.stat().st_nlink == 2 and dest.read_bytes() == server.body
+    with pytest.raises(runtime._LocalFailure):
+        client.list_objects_v2_page(prefix=PREFIX)
+    with pytest.raises(runtime._LocalFailure):
+        client.get_bytes(object_key="item")
+    assert len(server.calls) == 1 and not server.waits and not server.log.exists()

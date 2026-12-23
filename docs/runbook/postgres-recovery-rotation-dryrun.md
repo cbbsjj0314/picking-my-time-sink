@@ -295,9 +295,9 @@ Supervisor는 fork 전에 `SIGCHLD`를 default로 복원한다. Linux worker는 
 A8 전용 client는 같은 LIST page 또는 같은 GET object를 2초, 5초 대기 후 최대 두 번 재시도한다. 최초 요청을 포함해 요청당 최대 세 번이다. DELETE, publish, collector 전체와 executor 전체는 재시도하지 않는다.
 
 - 기록·임시 파일 생성·배치·정리 오류는 예외 체인에 통신 오류가 있어도 재시도하지 않는다. 그다음 `__cause__`와 `__context__`에서 `HTTPError`를 찾으면 HTTP 429, 500, 502, 503, 504만 재시도한다. HTTP 오류가 없으면 `URLError.reason`을 포함해 `RemoteDisconnected`, `IncompleteRead`, `ConnectionError` 계열, `TimeoutError`, `SSLEOFError`, `EAI_AGAIN`, `ENETUNREACH`, `EHOSTUNREACH`, `ENETDOWN`만 허용한다. 인증서, local I/O, 크기 초과, XML·metadata·checksum 검증 실패와 미분류 오류는 재시도하지 않는다. 각 시도는 이전 예외 처리 밖에서 시작한다.
-- LIST를 포함한 HTTP GET 오류 응답은 request 제한 시간 안에 본문을 읽지 않고 닫는다. 빈 본문과 원래 상태 코드를 전달한다. 각 read 결과가 요청 크기와 남은 `Content-Length` 중 작은 값보다 짧으면 `IncompleteRead`로 처리한다. 길이를 모르면 기존 검증을 적용한다.
+- LIST를 포함한 HTTP GET 오류 응답은 request 제한 시간 안에 본문을 읽지 않고 닫는다. 빈 본문과 원래 상태 코드를 전달한다. 각 read 결과가 요청 크기와 남은 `Content-Length` 중 작은 값보다 짧으면 `IncompleteRead`로 처리한다. 단, 이미 받은 byte 수가 상한을 초과했으면 크기 초과로 중단한다. 길이를 모르면 기존 검증을 적용한다.
 - `get_file`은 목적지가 이미 있으면 요청 전에 거부한다. 시도마다 목적지와 같은 directory 아래 새 private directory에 처음부터 받는다. 성공하면 `os.link`로 덮어쓰기 없이 배치하고 임시 이름을 지워 최종 link 수를 1로 유지한다. 실패해도 해당 시도의 임시 파일과 directory만 정리한다. 강제 종료 시 private 임시 항목이 남을 수 있으며 기존 UNKNOWN 판정과 evidence 보존 규칙을 따른다.
-- Request timeout은 재시도할 수 있다. Transport와 재시도 loop는 가장 이른 execution 또는 lock deadline을 적용하며, request timeout과 동시에 만료해도 중단한다. 각 시도 전과 대기 전후에 상한을 확인한다. 대기도 기존 상한에 포함하며 종료 signal은 재시도하지 않는다.
+- Request timeout은 재시도할 수 있다. 다른 오류를 처리하던 중 request timeout이 발생하면 원래 오류로 재시도 여부를 판단한다. Transport와 재시도 loop는 가장 이른 execution 또는 lock deadline을 연장 없이 유지한다. 이 상한이 만료되면 원래 오류나 request timeout에 우선해 중단한다. 각 시도 전과 대기 전후에 상한을 확인한다. 대기도 기존 상한에 포함하며 종료 signal은 재시도하지 않는다.
 - `private_parent/<attempt_id>.retries.jsonl`이 이미 있으면 요청 전에 거부한다. 첫 재시도 때 attempt directory 밖에 `0600`으로 배타 생성한다. 재시도 직전에 `utc`, `operation`, `classification`만 한 줄씩 추가하고 매번 fsync한다. 1 MiB 상한에 도달하면 기록 실패로 처리한다. 기록 또는 정리에 한 번이라도 실패하면 해당 client는 이후 LIST와 GET을 보내지 않고 executor는 새 DELETE 없이 중단한다.
 - 기록 직후 중단되면 줄 수가 실제 재시도 수보다 많을 수 있다. 파일이 없으면 재시도 요청이 없었다. 용량 계산에 기록용 1 MiB와 inode 하나, 임시 directory용 block과 inode 각 하나를 추가한다. 동시에 유지하는 부분 파일은 하나다.
 
