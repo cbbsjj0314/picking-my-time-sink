@@ -15,6 +15,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import timedelta
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -586,6 +587,89 @@ def test_alarm_during_open_failure(server, env, monkeypatch, case):
         assert len(server.calls) == 1 and not server.waits and not server.log.exists()
 
 
+def inject_teardown_alarm(monkeypatch, server, nested, wait, expire_at=None):
+    original_timer = signal.setitimer
+    offset = 0
+
+    def monotonic():
+        # Expire the request at the first remaining() check after dispatch.
+        if nested and server.calls and not offset:
+            return time.monotonic() + 3
+        return time.monotonic() + offset
+
+    def disarm(which, seconds):
+        nonlocal offset
+        if seconds == 0 and not offset:
+            if nested:
+                assert isinstance(sys.exception(), runtime.DeadlineExpired)
+            # Advance past the request (or enclosing) deadline exactly at teardown.
+            offset = expire_at - time.monotonic() + 1 if expire_at else 3
+            signal.raise_signal(signal.SIGALRM)
+        return original_timer(which, seconds)
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=monotonic, sleep=wait))
+    monkeypatch.setattr(signal, "setitimer", disarm)
+
+
+@pytest.mark.parametrize("timing", ["ordinary", "alarm", "nested"])
+@pytest.mark.parametrize("kind", ["valid", "oversized", "xml", "bucket", "prefix", "bytes", "file"])
+def test_completed_response(server, client, env, monkeypatch, tmp_path, timing, kind):
+    if timing != "ordinary":
+        inject_teardown_alarm(monkeypatch, server, timing == "nested", server.waits.append)
+    if kind == "xml":
+        env["transport"].edit_page = lambda xml, token: "<broken"
+    elif kind == "bucket":
+        env["transport"].edit_page = lambda xml, token: xml.replace("bucket", "other")
+    elif kind == "prefix":
+        env["transport"].edit_page = lambda xml, token: xml.replace(PREFIX, "other/")
+
+    with runtime.deadline_at(client.deadline):
+        if kind == "bytes":
+            assert client.get_bytes(object_key="item") == server.body
+        elif kind == "file":
+            dest = tmp_path / "out"
+            client.get_file(object_key="item", destination_path=dest)
+            assert dest.read_bytes() == server.body and dest.stat().st_nlink == 1
+        elif kind == "valid":
+            assert client.list_objects_v2_page(prefix=PREFIX).objects == ()
+        else:
+            with pytest.raises(S3CompatibleObjectStoreError, match="list_objects_v2_page failed"):
+                client.list_objects_v2_page(
+                    prefix=PREFIX, max_response_bytes=10 if kind == "oversized" else 4096
+                )
+        assert runtime._active_deadline == client.deadline
+    assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+
+
+@pytest.mark.parametrize("timing", ["alarm", "nested", "cause"])
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, SystemExit, ValueError])
+def test_completed_response_teardown_failure(server, client, monkeypatch, failure, timing):
+    original_exit = HTTPResponse.__exit__
+    error = failure()
+
+    def interrupted_exit(response, *args):
+        original_exit(response, *args)
+        if timing == "cause":
+            # The immediate context is a timeout, but the explicit cause is not.
+            try:
+                runtime.remaining(runtime._active_deadline)
+            except runtime.DeadlineExpired:
+                raise runtime.DeadlineExpired() from error
+        try:
+            raise error
+        except failure:
+            if timing == "nested":
+                runtime.remaining(runtime._active_deadline)
+            raise
+
+    monkeypatch.setattr(HTTPResponse, "__exit__", interrupted_exit)
+    inject_teardown_alarm(monkeypatch, server, timing != "alarm", server.waits.append)
+    with runtime.deadline_at(client.deadline), pytest.raises(failure) as caught:
+        client.get_bytes(object_key="item")
+    assert caught.value is error
+    assert len(server.calls) == 1 and not server.waits and not server.log.exists()
+
+
 @pytest.mark.parametrize("scope", ["execution", "lock"])
 @pytest.mark.parametrize(
     "case", ["retry", "expired", "expired-terminal", "nested-retry", "nested-expired"]
@@ -598,26 +682,19 @@ def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
     execution = time.monotonic() + 30
     outer = execution if scope == "execution" else execution - 15
     client = runtime.client_for(server.config, env["runtime"], execution, "test")
-    original_timer = signal.setitimer
     previous_handler = signal.getsignal(signal.SIGALRM)
-    offset = 0
     snapshots = []
+    if case == "retry":
+        server.fault = sequence("short")
+    elif case == "nested-retry":
+        # Interrupt consumption before the GET has completed.
+        read = runtime._GetResponse.read
 
-    def monotonic():
-        # Expire the request at deadline_at's post-response remaining() check.
-        if nested and server.calls and not offset:
-            return time.monotonic() + 3
-        return time.monotonic() + offset
+        def interrupted_read(response, *args):
+            runtime.remaining(runtime._active_deadline)
+            return read(response, *args)
 
-    def disarm(which, seconds):
-        nonlocal offset
-        if seconds == 0 and not offset:
-            if nested:
-                assert isinstance(sys.exception(), runtime.DeadlineExpired)
-            # Advance past the request (or enclosing) deadline exactly at teardown.
-            offset = outer - time.monotonic() + 1 if expire else 3
-            signal.raise_signal(signal.SIGALRM)
-        return original_timer(which, seconds)
+        monkeypatch.setattr(runtime._GetResponse, "read", interrupted_read)
 
     def snapshot(deadline):
         assert runtime._active_deadline == deadline
@@ -631,8 +708,7 @@ def test_alarm_during_timer_restoration(server, env, monkeypatch, scope, case):
         server.waits.append(delay)
         snapshot(outer)
 
-    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=monotonic, sleep=wait))
-    monkeypatch.setattr(signal, "setitimer", disarm)
+    inject_teardown_alarm(monkeypatch, server, nested, wait, outer if expire else None)
     expected = pytest.raises(runtime.DeadlineExpired) if expire else nullcontext()
     with expected, runtime.deadline_at(execution):
         with runtime.deadline_at(outer) if scope == "lock" else nullcontext():

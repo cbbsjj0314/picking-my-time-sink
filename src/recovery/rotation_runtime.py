@@ -454,13 +454,33 @@ def _empty_http_error(exc: HTTPError) -> HTTPError:
     return HTTPError(exc.url, exc.code, exc.msg, exc.headers, BytesIO())
 
 
+def _interrupted_failure(alarm: DeadlineExpired) -> BaseException | None:
+    # Only unwrap overlapping alarms. Keep other exceptions intact for classification.
+    pending = [alarm]
+    seen = set()
+    failure = None
+    while pending:
+        exc = pending.pop()
+        if isinstance(exc, DeadlineExpired):
+            if id(exc) not in seen:
+                seen.add(id(exc))
+                pending.extend(e for e in (exc.__context__, exc.__cause__) if e is not None)
+        elif not isinstance(exc, Exception):
+            return exc
+        elif failure is None:
+            failure = exc
+    return failure
+
+
 def bounded_transport(request_seconds: int, deadline: float):
     @contextmanager
     def transport(request, *, context):
-        outer = min(deadline, _active_deadline)
+        enclosing = _active_deadline
+        outer = min(deadline, enclosing)
         request_deadline = min(outer, time.monotonic() + request_seconds)
         is_get = request.get_method() == "GET"
         checked = None
+        completed = False
         try:
             with deadline_at(request_deadline):
                 opener = build_opener(
@@ -487,14 +507,21 @@ def bounded_transport(request_seconds: int, deadline: float):
                         raise
                     if checked.incomplete is not None:
                         raise checked.incomplete
+                    completed = True
             return
         except DeadlineExpired as alarm:
             if request_deadline == outer:
                 raise
             remaining(outer)
-            failure = alarm.__context__
-            # A pending SIGALRM can interrupt teardown of the same request timeout.
-            if not is_get or failure is None or isinstance(failure, DeadlineExpired):
+            if not is_get:
+                raise TimeoutError("recovery request timed out") from None
+            if _active_deadline != enclosing:
+                raise
+            failure = _interrupted_failure(alarm)
+            if failure is None:
+                if completed:
+                    # LIST still has to validate the received page outside the transport.
+                    return
                 raise TimeoutError("recovery request timed out") from None
 
         # Re-raise outside the alarm handler to preserve the original HTTP cause/context.
