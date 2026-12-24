@@ -17,15 +17,18 @@ PYTHONPATH=src poetry run python -m observability.collection_monitor check \
   --chzzk-orchestration-dir <chzzk-orchestration-dir> \
   --chzzk-probe-dir <chzzk-probe-dir> \
   --authority-marker <authority-marker-file> \
+  --daily-start 02:00 \
   --state-dir <private-state-dir>
 
 PYTHONPATH=src poetry run python -m observability.collection_monitor status \
   --state-dir <private-state-dir>
 ```
 
-- `check`는 한 번 점검하고 종료한다. 상주하지 않는다. **호출 간격은 30분 이하여야 한다.** 간격이 35분을 넘으면 점검 기록만으로는 활동이 이어지지 않아 `HOST_IDLE` 추정이 과해진다.
+- `check`는 한 번 점검하고 종료한다. 상주하지 않는다. **점검은 30분 간격을 권장한다.** 간격이 35분을 넘으면 점검 기록만으로는 활동이 이어지지 않아 `HOST_IDLE` 추정이 과해진다. 더 짧은 간격의 한계는 아래 `알려진 한계`를 따른다.
 - `check --dry-run`은 읽기와 판정만 하고 결과를 출력한다. 상태를 저장하거나 외부로 보내지 않으며 lock도 잡지 않는다.
 - `status`는 저장된 최신 결과만 읽는다. 다른 파일, DB, network는 쓰지 않는다. 저장된 결과가 없거나 읽을 수 없으면 1로 끝난다.
+- `--daily-start HH:MM`은 `steam-daily` 수집의 시작 시각이다. KST 24시간제 두 자리 형식으로 쓰며 `check`와 `check --dry-run`에 필수다. `status`에는 쓰지 않는다. 위의 `02:00`은 임의의 예시다. 실제 값은 local/private 설정으로 관리하고 public repo, issue, PR에 남기지 않는다.
+- `--daily-start`는 `03:45`까지 받는다. 실행 중 허용 60분을 더한 시각이 판정 시각 04:45를 넘지 않아야 하기 때문이며, 전날 밤 시각도 받지 않는다. 값이 없거나 잘못되면 exit 2로 끝나고 입력값을 출력하지 않는다.
 - 경로에는 기본값이 없다. State directory에는 전용 directory를 지정한다. `check`가 이 directory의 권한을 0700으로 바꾼다.
 
 환경 변수는 다음과 같다. 값은 source, log, issue, PR에 남기지 않는다.
@@ -79,7 +82,7 @@ Run ID 형식의 directory만 run으로 본다. 기준값은 `collection_monitor
 - 최신 적재 2회의 적재율이 모두 기준 미만이다. 기준은 `steam-ccu` 90%, `steam-price` 80%이고 `chzzk`에는 없다.
 - 최신 적재의 DB 대조가 불일치다.
 
-`steam-daily`는 KST 날짜별로 판정한다. 04:45 전에는 당일 적재가 있을 때만 당일을 보고, 없으면 전날을 본다. 적재율 기준은 reviews 90%이며 한 번의 run으로 판정한다. 실패한 run은 활동 공백과 겹쳐도 이상이다.
+`steam-daily`는 KST 날짜별로 판정한다. 04:45 전에는 당일 적재가 있을 때만 당일을 보고, 없으면 전날을 본다. 적재율 기준은 reviews 90%이며 한 번의 run으로 판정한다. 실패한 run은 활동 공백과 겹쳐도 이상이다. 해당 날짜의 run이 없으면 `HOST_IDLE`이 그 날짜의 `--daily-start` 시각을 포함할 때만 판단 보류이고, 아니면 이상이다.
 
 한번 이상으로 확정되면 정상 근거가 생길 때까지 이상을 유지한다. 근거를 읽지 못했다는 이유로 해소하지 않는다.
 
@@ -98,6 +101,14 @@ Run ID 형식의 directory만 run으로 본다. 기준값은 `collection_monitor
 ### `observation`
 
 어느 대상이든 필요한 근거를 2회 연속 점검에서 읽지 못하면 이상이다. 근거는 결과 directory, 확정된 최신 run의 결과 파일, 기록된 bucket 또는 날짜, DB 대조다. 이 횟수는 수집의 연속 실패와 별개이며, 모든 대상의 근거를 다시 읽으면 정상으로 돌아온다. `missing`은 파일이 없다는 사실을 확인한 것이므로 읽기 실패로 세지 않는다.
+
+끝나지 않은 run에는 실행 중 허용 시간을 적용한다. Run이 `loaded`로 분류된 뒤에는 bucket 또는 날짜를 읽지 못하거나 DB 대조에 실패하면 허용 시간을 기다리지 않고 바로 센다.
+
+### 알려진 한계
+
+- 30분보다 짧은 간격으로 점검하면 CHZZK fetch/write가 중간에 끊긴 경우 다음 주기 전에 `observation` 알림이 갈 수 있다.
+- CHZZK fetch와 guarded write 사이에서 오래 멈추면 특정 수집 실패나 write 실패가 아니라 `observation` 문제로 보고될 수 있다.
+- 이때 알림은 문제가 있다는 사실을 알리지만, 이유가 중단된 단계를 정확히 가리키지 않을 수 있다. 해당 주기의 no-write run과 guarded-write run 결과를 함께 확인한다.
 
 ## 이유
 

@@ -14,6 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, NoReturn
@@ -48,12 +49,13 @@ def _minutes(value: int) -> dt.timedelta:
     return dt.timedelta(minutes=value)
 
 
+DAILY_ALLOWANCE = _minutes(60)
 TARGETS = (
     Target(CHZZK, allowance=_minutes(15), deadline=_minutes(70)),
     Target(STEAM_CCU, allowance=_minutes(25), deadline=_minutes(70), min_ratio=0.90),
     Target(STEAM_PRICE, allowance=_minutes(30), deadline=_minutes(120), min_ratio=0.80),
     # Daily has no elapsed deadline; it is judged per KST date.
-    Target(STEAM_DAILY, allowance=_minutes(60), min_ratio=0.90),
+    Target(STEAM_DAILY, allowance=DAILY_ALLOWANCE, min_ratio=0.90),
 )
 SUBJECTS = (*(target.name for target in TARGETS), OBSERVATION)
 
@@ -62,7 +64,6 @@ ACTIVITY_LOOKBACK = dt.timedelta(hours=48)
 MAX_CLOSED_IDLE = 200
 MAX_OPENED_RUNS = 50
 DAILY_DUE = dt.time(4, 45)
-DAILY_SCHEDULED = dt.time(3, 20)
 STALE_AFTER = _minutes(45)
 FAILURE_LIMIT = 2
 UNREAD_LIMIT = 2
@@ -123,6 +124,7 @@ REASON_LABELS = {
 }
 
 RUN_ID_RE = re.compile(r"\d{8}T\d{6}(?:\d{6})?Z")
+DAILY_START_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 NTFY_TOPIC_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 HISTORY_NAME_RE = re.compile(r"history-(\d{8})\.jsonl")
 
@@ -769,6 +771,7 @@ def judge_daily(
     marker_missing: bool,
     idle: Sequence[Interval],
     now: dt.datetime,
+    daily_start: dt.time,
 ) -> Judgement:
     """Judge the daily target for one KST date, holding an unresolved abnormal verdict."""
 
@@ -779,6 +782,7 @@ def judge_daily(
         marker_missing=marker_missing,
         idle=idle,
         now=now,
+        daily_start=daily_start,
     )
     if judged.verdict not in SETTLED and subject.settled == ABNORMAL:
         return replace(_held(subject), estimated_missing=judged.estimated_missing)
@@ -793,6 +797,7 @@ def _judge_daily_date(
     marker_missing: bool,
     idle: Sequence[Interval],
     now: dt.datetime,
+    daily_start: dt.time,
 ) -> Judgement:
     def runs_on(day: dt.date) -> dict[str, Run]:
         newest: dict[str, Run] = {}
@@ -831,7 +836,7 @@ def _judge_daily_date(
         )
         reason = "RESULT_MISSING"
     else:
-        scheduled = dt.datetime.combine(day, DAILY_SCHEDULED, KST)
+        scheduled = dt.datetime.combine(day, daily_start, KST)
         explained = any(start <= scheduled <= end for start, end in idle)
         reason = "NO_RECENT_RUN"
     if explained:
@@ -934,7 +939,9 @@ def _target_view(
     }
 
 
-def run_check(state: State, paths: Paths, connect: Connect, now: dt.datetime) -> CheckResult:
+def run_check(
+    state: State, paths: Paths, daily_start: dt.time, connect: Connect, now: dt.datetime
+) -> CheckResult:
     """Read new evidence, judge every subject at `now`, and update `state` in memory."""
 
     history: list[dict[str, Any]] = []
@@ -974,7 +981,11 @@ def run_check(state: State, paths: Paths, connect: Connect, now: dt.datetime) ->
         directory_ok = listings[target.name] is not None
         gaps[target.name] = evidence_gap(subject, directory_ok)
         subject.unread_count = subject.unread_count + 1 if gaps[target.name] else 0
-        judge = judge_interval if target.deadline is not None else judge_daily
+        judge = (
+            judge_interval
+            if target.deadline is not None
+            else partial(judge_daily, daily_start=daily_start)
+        )
         judgements[target.name] = judge(
             target,
             subject,
@@ -1356,10 +1367,10 @@ def read_delivery(ntfy_base_url: str) -> Delivery:
 
 
 def _evaluate(
-    paths: Paths, state_dir: Path, connect: Connect, now: dt.datetime
+    paths: Paths, daily_start: dt.time, state_dir: Path, connect: Connect, now: dt.datetime
 ) -> tuple[State, CheckResult]:
     state, reset = load_state(state_dir)
-    result = run_check(state, paths, connect, now)
+    result = run_check(state, paths, daily_start, connect, now)
     if reset is not None:
         result.latest["state_reset"] = reset
         result.transitions.insert(0, {"at": _iso(now), "event": "state_reset", "cause": reset})
@@ -1368,6 +1379,7 @@ def _evaluate(
 
 def check(
     paths: Paths,
+    daily_start: dt.time,
     state_dir: Path,
     delivery: Delivery,
     *,
@@ -1392,7 +1404,7 @@ def check(
             print("다른 점검이 실행 중", file=sys.stderr)
             return EXIT_LOCK_BUSY
 
-        state, result = _evaluate(paths, state_dir, connect, now)
+        state, result = _evaluate(paths, daily_start, state_dir, connect, now)
         alert_status = "없음"
         try:
             save_check(state_dir, state, result, now)
@@ -1440,8 +1452,22 @@ class _Parser(argparse.ArgumentParser):
         self.exit(EXIT_CONFIG, "설정 오류: 명령 인자를 확인한다\n")
 
 
+def parse_daily_start(value: str) -> dt.time:
+    """Parse a KST HH:MM start whose in-progress allowance ends by the daily due time."""
+
+    matched = DAILY_START_RE.fullmatch(value)
+    if matched is None:
+        raise ValueError("HH:MM required")
+    hour, minute = int(matched[1]), int(matched[2])
+    # Durations do not wrap at midnight, so a late-night start cannot pass as an early one.
+    allowed_until = dt.timedelta(hours=hour, minutes=minute) + DAILY_ALLOWANCE
+    if allowed_until > dt.timedelta(hours=DAILY_DUE.hour, minutes=DAILY_DUE.minute):
+        raise ValueError("start is too late for the daily due time")
+    return dt.time(hour, minute)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build the `check` / `status` parser. No production path has a default."""
+    """Build the `check` / `status` parser. No production value has a default."""
 
     parser = _Parser(prog="python -m observability.collection_monitor", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1453,6 +1479,13 @@ def build_parser() -> argparse.ArgumentParser:
         ("--authority-marker", "file whose presence allows collection to run"),
     ):
         check_parser.add_argument(option, type=Path, required=True, help=description)
+    check_parser.add_argument(
+        "--daily-start",
+        type=parse_daily_start,
+        required=True,
+        metavar="HH:MM",
+        help="KST start time of the daily collection, 03:45 at the latest",
+    )
     check_parser.add_argument("--ntfy-base-url", default=DEFAULT_NTFY_BASE_URL)
     check_parser.add_argument(
         "--dry-run", action="store_true", help="read and judge only; store and send nothing"
@@ -1493,7 +1526,7 @@ def run_cli(
             ("POSTGRES_HOST", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD")
         )
         if args.dry_run:
-            _, result = _evaluate(paths, args.state_dir, connect, now)
+            _, result = _evaluate(paths, args.daily_start, args.state_dir, connect, now)
             print(render(result.latest, now))
             print("\ndry-run: 저장과 전송 없음")
             return EXIT_OK
@@ -1501,6 +1534,7 @@ def run_cli(
         with httpx.Client(transport=transport) as client:
             return check(
                 paths,
+                args.daily_start,
                 args.state_dir,
                 delivery,
                 client=client,
