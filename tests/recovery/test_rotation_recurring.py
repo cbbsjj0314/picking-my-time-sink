@@ -89,7 +89,12 @@ def test_two_rounds(cycle):
     records = list(first.rglob("manifest.json")) + [first / "execution/journal.jsonl"]
     for i in range(10):
         add_generation(cycle, f"next-{i}", timedelta(seconds=100 - i))
-    prepare(cycle, "second")
+    summary = prepare(cycle, "second")
+    expected = monthly.copies(first, cycle["runtime"]["uid"])
+    assert summary["cleanup"] == {
+        "count": len(expected),
+        "bytes": sum(row[3] for row in expected.values()),
+    }
     assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "verified"
     close(cycle, "second")
     assert list(first.rglob("*.dump")) == [extra]
@@ -215,7 +220,7 @@ def test_interrupted_round_blocks_progress(cycle, monkeypatch, case):
         cycle["transport"].delete_hook = interrupt
     request = approval(cycle)
     assert call(cycle, "execute", **request)["next"] == case
-    assert call(cycle, "status") == {"next": case}
+    assert call(cycle, "status")["next"] == case
     with pytest.raises(ValueError):
         call(cycle, "execute", **request)
     with pytest.raises(ValueError):
@@ -274,5 +279,268 @@ def test_status_sanitized(cycle, monkeypatch, capsys):
     monkeypatch.setattr(monthly, "dispatch", lambda _: call(cycle, "status"))
     assert monthly.main() == 1
     output = capsys.readouterr()
-    assert output.out.strip() == '{"next":"refused_check_status"}'
+    assert rt.decode(output.out) == {
+        "next": "refused_check_status",
+        "failure": "input_or_environment",
+    }
     assert not output.err
+
+
+def exceptional(data, name="first", **changes):
+    details = {
+        "reason": "exceptional",
+        "confirmed": True,
+        "worker_stopped": True,
+        "local_checked": True,
+        "r2_checked": True,
+        "reference": APPROVAL.rsplit("-", 1)[0] + "-9",
+    }
+    return call(data, "close", name, **{**details, **changes})
+
+
+def ordinary(data, **changes):
+    return call(data, "close", **{"reason": "no_delete", "confirmed": True, **changes})
+
+
+@pytest.mark.parametrize("case", ["before_journal", "preflight", "not_sent"])
+def test_refusal_can_release_copies_without_replaying(cycle, monkeypatch, case):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    if case == "before_journal":
+        cycle["writer"].chmod(0o644)
+    elif case == "preflight":
+        objects = cycle["transport"].objects
+        key = next(iter(objects))
+        previous = objects.pop(key)
+    else:
+        schedule = monthly.executor.schedule_window
+
+        def stop_before_delete(*args):
+            journal = folder / "execution/journal.jsonl"
+            if journal.is_file() and b'"intent"' in journal.read_bytes():
+                raise ValueError("synthetic")
+            schedule(*args)
+
+        monkeypatch.setattr(monthly.executor, "schedule_window", stop_before_delete)
+    request = approval(cycle)
+    result = call(cycle, "execute", **request)
+    assert result["next"] == "refused"
+    assert result["failure"] == ("preflight" if case == "before_journal" else "pre_delete")
+    if case == "not_sent":
+        assert b'"not_sent"' in (folder / "execution/journal.jsonl").read_bytes()
+    with pytest.raises(ValueError):
+        ordinary(cycle, confirmed=False)
+    with pytest.raises(ValueError):
+        prepare(cycle, "other")
+    if case == "preflight":
+        cycle["transport"].objects[key] = previous
+    assert ordinary(cycle)["next"] == "closed"
+    with pytest.raises(ValueError):
+        call(cycle, "execute", **request)
+    assert prepare(cycle, "second")["cleanup"]["count"] > 0
+    assert not cycle["transport"].deletes
+    if case == "preflight":
+        assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "verified"
+        assert not list(folder.rglob("*.dump"))
+        assert (folder / "execution/journal.jsonl").is_file()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "deleted_journal",
+        "torn",
+        "worker",
+        "code",
+        "receipt",
+        "sent",
+        "unreadable",
+        "missing_result",
+    ],
+)
+def test_inconclusive_refusal_needs_separate_authority(cycle, case):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    cycle["transport"].objects.pop(next(iter(cycle["transport"].objects)))
+    assert call(cycle, "execute", **approval(cycle))["next"] == "refused"
+    journal = folder / "execution/journal.jsonl"
+    result = folder / "result.json"
+    if case == "deleted_journal":
+        journal.unlink()
+    elif case == "torn":
+        journal.write_bytes(journal.read_bytes()[:-1])
+    elif case == "worker":
+        result.write_bytes(rt.canonical({**monthly.load(result), "worker_exited": False}))
+    elif case == "code":
+        result.write_bytes(rt.canonical({**monthly.load(result), "executor_code": 2}))
+    elif case == "receipt":
+        (folder / "refusal.json").unlink()
+    elif case == "sent":
+        journal.write_bytes(journal.read_bytes() + b'{"status":"acknowledged"}\n')
+    elif case == "unreadable":
+        journal.chmod(0o644)
+    else:
+        result.unlink()
+    with pytest.raises(ValueError):
+        ordinary(cycle)
+    with pytest.raises(ValueError):
+        prepare(cycle, "second")
+    assert exceptional(cycle)["next"] == "closed"
+    assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("case", ["partial", "unknown", "post_failed"])
+def test_exceptional_closure_preserves_copies_and_consumes_comment(cycle, monkeypatch, case):
+    prepare(cycle)
+    if case == "partial":
+        monkeypatch.setattr(monthly.executor, "delete_local", lambda *_: rt.require(False))
+    elif case == "unknown":
+        monkeypatch.setattr(rt, "supervise", lambda *_, **options: options["unknown"])
+    else:
+        monkeypatch.setattr(monthly, "verify_result", lambda *_: 1)
+    request = approval(cycle)
+    assert call(cycle, "execute", **request)["next"] == case
+    deletes = list(cycle["transport"].deletes)
+    for key in ("worker_stopped", "confirmed", "local_checked", "r2_checked"):
+        with pytest.raises(ValueError):
+            exceptional(cycle, **{key: False})
+    for ref in (APPROVAL, request["reference"], "", APPROVAL.replace("/pull/1#", "/pull/8#")):
+        with pytest.raises(ValueError):
+            exceptional(cycle, reference=ref)
+    with pytest.raises(ValueError):
+        prepare(cycle, "second")
+    assert exceptional(cycle)["next"] == "closed"
+    assert cycle["transport"].deletes == deletes
+    with pytest.raises(ValueError):
+        call(cycle, "execute", **request)
+    monkeypatch.setattr(
+        rt, "supervise", lambda seconds, work, **kwargs: work(time.monotonic() + seconds, None)
+    )
+    for i in range(10):
+        add_generation(cycle, f"later-{i}", timedelta(seconds=100 - i))
+    if case == "partial":
+        # The synthetic first remote generation is gone. Keep the inconsistent source blocked.
+        with pytest.raises(ValueError):
+            prepare(cycle, "second")
+        assert (cycle["parent"] / "second/request.json").is_file()
+        return
+    assert prepare(cycle, "second")["cleanup"] == {"count": 0, "bytes": 0}
+    second = approval(cycle, "second")
+    second["reference"] = monthly.load(cycle["parent"] / "first/closed.json")["reference"]
+    with pytest.raises(ValueError):
+        call(cycle, "execute", "second", **second)
+    assert cycle["transport"].deletes == deletes
+
+
+def test_hold_interrupted_cleanup_across_future_rounds(cycle, monkeypatch):
+    prepare(cycle)
+    call(cycle, "execute", **approval(cycle))
+    close(cycle, "first")
+    for i in range(10):
+        add_generation(cycle, f"next-{i}", timedelta(seconds=120 - i))
+    assert prepare(cycle, "second")["cleanup"]["count"] > 1
+    first = cycle["parent"] / "first"
+    second = cycle["parent"] / "second"
+    with monkeypatch.context() as patch:
+
+        def stop_after_one(parent, approved, uid):
+            only = approved["first"]["copies"]
+            path = first / next(iter(only))
+            path.unlink()
+            raise OSError("synthetic sensitive path")
+
+        patch.setattr(monthly, "cleanup", stop_after_one)
+        result = call(cycle, "execute", "second", **approval(cycle, "second"))
+        assert result == {"next": "cleanup_incomplete", "failure": "private_io"}
+        assert monthly.load(second / "result.json")["phase"] == "cleanup"
+    retained = {file for root in (first, second) for file in root.rglob("*.dump")}
+    assert any(file.is_relative_to(first) for file in retained)
+    assert any(file.is_relative_to(second) for file in retained)
+    with pytest.raises(ValueError):
+        prepare(cycle, "third")
+    assert exceptional(cycle, "second")["next"] == "closed"
+    for i in range(10):
+        add_generation(cycle, f"last-{i}", timedelta(seconds=80 - i))
+    assert prepare(cycle, "third")["cleanup"] == {"count": 0, "bytes": 0}
+    request = approval(cycle, "third")
+    request["reference"] = APPROVAL.rsplit("-", 1)[0] + "-5"
+    assert call(cycle, "execute", "third", **request)["next"] == "verified"
+    assert all(path.is_file() for path in retained)
+
+
+def test_private_diagnostics_before_and_after_creation(cycle, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["monthly"])
+    monkeypatch.setattr(
+        rt,
+        "read_stdin",
+        lambda: {
+            "round": "first",
+            "action": "survey",
+            "bindings": cycle["bindings"],
+            "runtime": cycle["runtime"],
+            "details": {
+                "confirmation": None,
+                "gate_ref": APPROVAL,
+                "writer_env": str(cycle["writer"]),
+                "execution": EXECUTION,
+                "expires_utc": "invalid",
+            },
+        },
+    )
+    assert monthly.main() == 1
+    output = capsys.readouterr()
+    assert rt.decode(output.out)["failure"] == "pin_confirmation"
+    assert not output.err
+    assert not (cycle["parent"] / "first").exists()
+    evidence = monthly.load(next((cycle["parent"] / ".failures").iterdir()))
+    assert evidence["phase"] == "survey_input" and evidence["category"] == "pin_confirmation"
+    with pytest.raises(ValueError):
+        prepare(cycle, execution=dict(EXECUTION, max_deletions=1))
+    failed = monthly.load(cycle["parent"] / "first/failure.json")
+    assert failed["phase"] == "planning" and failed["category"] == "deletion_limit"
+    assert call(cycle, "status")["failure"] == "deletion_limit"
+
+
+@pytest.mark.parametrize("case", ["no_worker", "lost_exit", "contradictory_finish"])
+def test_refusal_requires_independent_evidence(cycle, monkeypatch, case):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    cycle["transport"].objects.pop(next(iter(cycle["transport"].objects)))
+    if case == "contradictory_finish":
+        record = monthly.executor.Journal.record
+
+        def inconsistent(journal, **event):
+            if event["event"] == "finish":
+                event["status"] = "completed"
+            record(journal, **event)
+
+        monkeypatch.setattr(monthly.executor.Journal, "record", inconsistent)
+    else:
+
+        def supervise(seconds, work, **options):
+            if case == "no_worker":
+                return 1
+            assert work(time.monotonic() + seconds, None) == 1
+            return options["unknown"]
+
+        monkeypatch.setattr(rt, "supervise", supervise)
+    result = call(cycle, "execute", **approval(cycle))
+    if case == "lost_exit":
+        assert (folder / "refusal.json").is_file()
+        assert result == {"next": "unknown", "failure": "worker_unknown"}
+    else:
+        assert result == {"next": "refused", "failure": "refusal_unverified"}
+    with pytest.raises(ValueError):
+        ordinary(cycle)
+    assert not cycle["transport"].deletes
+    assert exceptional(cycle)["next"] == "closed"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="A8 supervisor requires Linux prctl")
+def test_forked_pre_journal_refusal(cycle, monkeypatch):
+    monkeypatch.setattr(rt, "supervise", supervisor)
+    prepare(cycle)
+    cycle["writer"].chmod(0o644)
+    assert call(cycle, "execute", **approval(cycle))["next"] == "refused"
+    assert ordinary(cycle)["next"] == "closed"
+    assert prepare(cycle, "second")["cleanup"]["count"] > 0

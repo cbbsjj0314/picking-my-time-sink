@@ -22,6 +22,25 @@ from recovery.rotation_runtime import canonical, decode, digest, fields_exact, r
 
 COPY_ROOTS = ("survey/captures", "execution/verification", "post")
 OUTCOMES = ("verified", "refused", "partial", "unknown")
+EXCEPTIONAL = (*OUTCOMES[1:], "post_failed", "cleanup_incomplete")
+
+
+class Refusal(ValueError):
+    def __init__(self, category):
+        self.category = category
+        super().__init__(category)
+
+
+def failure_category(error, phase):
+    if isinstance(error, Refusal):
+        return error.category
+    if isinstance(error, rt.DeadlineExpired | TimeoutError):
+        return "timeout"
+    if isinstance(error, BlockingIOError):
+        return "busy"
+    if isinstance(error, OSError):
+        return "private_io"
+    return phase
 
 
 def now():
@@ -78,30 +97,143 @@ def copies(folder, uid):
     return result
 
 
+def refusal_evidence(folder, plan=None):
+    """A8 can refuse before Journal.__enter__ or at the first delete precondition."""
+    attempt = folder / "execution"
+    try:
+        attempt.lstat()
+    except FileNotFoundError:
+        return "before_journal"
+    rt.private_directory(attempt, os.getuid())
+    data = rt.private_file(attempt / "journal.jsonl", os.getuid(), rt.INPUT_BYTES)
+    lines = data.splitlines(keepends=True)
+    require(len(lines) in (2, 4))
+    rows = [decode(line) for line in lines]
+    for line, row in zip(lines, rows, strict=True):
+        require(line == canonical(row) + b"\n")
+        rt.timestamp(row.pop("utc"))
+    rt.integer(rows[-1]["generations"], 0, 0)
+    started = load(folder / "started.json")
+    require(
+        rows[0]
+        == {
+            "event": "start",
+            "plan_sha256": started["digests"]["plan_sha256"],
+            "gate": started["reference"],
+        }
+    )
+    require(
+        rows[-1]
+        == {
+            "event": "finish",
+            "status": executor.STATUSES[1],
+            "generations": 0,
+        }
+    )
+    if len(rows) == 4:
+        intent = rows[1]
+        fields_exact(intent, "event", "action", "generation", "name", "sequence")
+        require(intent["event"] == "intent" and intent["action"] == "r2_delete")
+        rt.integer(intent["sequence"], 1, 1)
+        rt.pattern(intent["generation"], rt.ID)
+        rt.reference(intent["name"])
+        if plan is not None:
+            target = plan["targets"][0]
+            require(intent["generation"] == target)
+            require(
+                intent["name"]
+                == min(key for key in plan["state"]["remote"] if key.split("/")[-2] == target)
+            )
+        rt.integer(rows[2]["sequence"], 1, 1)
+        require(rows[2] == {**intent, "event": "result", "status": "not_sent"})
+    return digest(data)
+
+
+def confirmed_refusal(folder):
+    result = load(folder / "result.json")
+    require(result["status"] == "refused" and result["worker_exited"] is True)
+    rt.timestamp(result["at_utc"])
+    rt.integer(result["executor_code"], 1, 1)
+    for artifact in ("post", "post.json", "cleanup.json"):
+        require(not os.path.lexists(folder / artifact))
+    receipt = load(folder / "refusal.json")
+    started = load(folder / "started.json")
+    require(
+        receipt
+        == {
+            "round": folder.name,
+            "executor_code": 1,
+            "approval_sha256": digest(canonical(started)),
+            "journal": refusal_evidence(folder),
+        }
+    )
+    require(result["receipt_sha256"] == digest(canonical(receipt)))
+    rt.integer(receipt["executor_code"], 1, 1)
+    expected = "preflight" if receipt["journal"] == "before_journal" else "pre_delete"
+    require(result["phase"] == "execution" and result["category"] == expected)
+    unsigned = load(folder / "execution.json")
+    require(digest(canonical(unsigned)) == started["digests"]["execution_input_sha256"])
+    require(unsigned["plan_sha256"] == started["digests"]["plan_sha256"])
+
+
+def unused_comment(folder, gate, reference, maximum):
+    require(comment(reference) == comment(gate) and reference != gate)
+    identifier = reference.split("#")[1]
+    for other in folder.parent.iterdir():
+        if os.path.lexists(other / "started.json"):
+            require(load(other / "started.json")["reference"].split("#")[1] != identifier)
+        if other != folder and os.path.lexists(other / "closed.json"):
+            closed = load(other / "closed.json", maximum)
+            if closed["reason"] == "exceptional":
+                require(closed["reference"].split("#")[1] != identifier)
+
+
+def check_exception(folder, record):
+    require(record["worker_stopped"] is True and record["local_checked"] is True)
+    require(record["r2_checked"] is True and record["confirmed"] is True)
+    require(record["round"] == folder.name and record["reason"] == "exceptional")
+    require(record["status"] in EXCEPTIONAL)
+    rt.timestamp(record["at_utc"])
+    gate = load(folder / "request.json")["gate_ref"]
+    require(comment(record["reference"]) == comment(gate) and record["reference"] != gate)
+    require(isinstance(record["preserve"], list))
+    for name in record["preserve"]:
+        rt.pattern(name, rt.ID)
+
+
 def eligible(parent, current, uid, maximum):
     result = {}
+    held = set()
     for folder in sorted(parent.iterdir()):
-        if folder == current:
+        if folder == current or folder.name == ".failures":
             continue
         rt.pattern(folder.name, rt.ID)
         rt.private_directory(folder, uid)
         require((folder / "closed.json").exists())
         closed = load(folder / "closed.json", maximum)
-        require(closed["round"] == folder.name)
+        require(closed["round"] == folder.name and closed["confirmed"] is True)
+        if closed["reason"] == "exceptional":
+            check_exception(folder, closed)
+            held.update(closed["preserve"])
+            continue
         require((folder / "request.json").is_file())
-        require(closed["reason"] in ("next_backup_pass", "never_started"))
-        require(closed["confirmed"] is True)
         if closed["reason"] == "next_backup_pass":
             require(load(folder / "result.json")["status"] == "verified")
             require((folder / "post.json").is_file() and (folder / "started.json").is_file())
+        elif closed["reason"] == "no_delete":
+            confirmed_refusal(folder)
         else:
+            require(closed["reason"] == "never_started")
             require(not os.path.lexists(folder / "started.json"))
             require(not os.path.lexists(folder / "execution"))
         if (folder / "cleaned.json").exists():
             require(load(folder / "cleaned.json")["sha256"] == digest(canonical(closed)))
             continue
-        require(copies(folder, uid) == closed["copies"])
         result[folder.name] = closed
+    for name in held:
+        result.pop(name, None)
+    for name, closed in result.items():
+        require(copies(parent / name, uid) == closed["copies"])
     return result
 
 
@@ -118,6 +250,11 @@ def cleanup(parent, approved, uid):
                 os.unlink(path.name, dir_fd=fd)
                 os.fsync(fd)
         save(folder / "cleaned.json", {"sha256": digest(canonical(closed))})
+
+
+def cleanup_totals(approved):
+    entries = [entry for item in approved.values() for entry in item["copies"].values()]
+    return {"count": len(entries), "bytes": sum(entry[3] for entry in entries)}
 
 
 def aggregate(local, names):
@@ -150,18 +287,25 @@ def survey(folder, config, request, maximum):
     fields_exact(request, "gate_ref", "confirmation", "writer_env", "execution", "expires_utc")
     gate = request["gate_ref"]
     comment(gate)
-    pins = confirmation(request["confirmation"], folder.name, gate)
+    try:
+        pins = confirmation(request["confirmation"], folder.name, gate)
+    except (ValueError, TypeError) as error:
+        raise Refusal("pin_confirmation") from error
     execution = request["execution"]
     builder.validate_execution(execution)
     rt.integer(execution["max_new_generations"], 0, 15)
     runtime = config["runtime"]
     expiry = rt.timestamp(request["expires_utc"])
     checked = rt.timestamp(request["confirmation"]["checked_at_utc"])
-    require(now() < expiry <= checked + timedelta(days=3))
+    if not now() < expiry <= checked + timedelta(days=3):
+        raise Refusal("expiry")
     require(expiry <= rt.timestamp(runtime["schedule"]["valid_until_utc"]))
     runtime["schedule"]["valid_until_utc"] = request["expires_utc"]
     seconds = execution["max_execution_seconds"]
-    rt.schedule_window(runtime["schedule"], seconds)
+    try:
+        rt.schedule_window(runtime["schedule"], seconds)
+    except ValueError as error:
+        raise Refusal("schedule") from error
     writer = rt.lexical(request["writer_env"])
     rt.separate(folder.parent, writer)
     folder.mkdir(mode=0o700)
@@ -176,14 +320,17 @@ def survey(folder, config, request, maximum):
         pins=pins,
         max_execution_seconds=seconds,
     )
-    require(
-        rt.supervise(seconds, lambda end, _: wsl.run_collection(value, deadline=end), unknown=3)
-        == 0
-    )
+    code = rt.supervise(seconds, lambda end, _: wsl.run_collection(value, deadline=end), unknown=3)
+    if code:
+        raise Refusal({1: "collection", 2: "preflight", 3: "worker_unknown"}[code])
     source = folder / "survey"
     uid = runtime["uid"]
     report = decode(rt.private_file(source / "report.json", uid, maximum))
     targets = [row["generation_id"] for row in report["advisory_candidates"]]
+    if not targets:
+        raise Refusal("no_candidates")
+    if len(targets) > execution["max_deletions"]:
+        raise Refusal("deletion_limit")
     payload, plan_hash = builder.build_from_source(
         "normal",
         source,
@@ -226,6 +373,7 @@ def survey(folder, config, request, maximum):
         },
     )
     summary = {
+        "cleanup": cleanup_totals(previous),
         "total": aggregate(local, local),
         "delete": aggregate(local, targets),
         "retain": aggregate(local, plan["retained"]),
@@ -242,7 +390,7 @@ def authorize(folder, config, request, maximum):
     fields_exact(request, "reference", "log_commit", "digests", "confirmation")
     original = load(folder / "request.json")
     gate = original["gate_ref"]
-    require(comment(request["reference"]) == comment(gate) and request["reference"] != gate)
+    unused_comment(folder, gate, request["reference"], maximum)
     rt.pattern(request["log_commit"], r"[0-9a-f]{40}")
     pins = confirmation(request["confirmation"], folder.name, gate)
     require(original["confirmation"]["round"] == folder.name)
@@ -252,7 +400,8 @@ def authorize(folder, config, request, maximum):
     )
     approved = request["digests"]
     fields_exact(approved, "plan_sha256", "execution_input_sha256", "copies_sha256")
-    require(approved == load(folder / "digests.json"))
+    if approved != load(folder / "digests.json"):
+        raise Refusal("approval_digests")
     value = load(folder / "execution.json")
     require(value["writer_env"] == original["writer_env"])
     schedule = config["runtime"]["schedule"]
@@ -270,7 +419,7 @@ def authorize(folder, config, request, maximum):
     require(plan["pins"] == rt.normalized_pins(original["confirmation"]["pins"]))
     if pins != plan["pins"]:
         save(folder / "invalidated.json", request["confirmation"])
-        raise ValueError("pins changed")
+        raise Refusal("pins_changed")
     previous = load(folder / "copies.json", maximum)
     require(digest(canonical(previous)) == approved["copies_sha256"])
     require(previous == eligible(folder.parent, folder, uid, maximum))
@@ -282,9 +431,6 @@ def authorize(folder, config, request, maximum):
     }
     executor.check_approval(value)
     rt.schedule_window(value["runtime"]["schedule"], value["max_execution_seconds"])
-    for other in folder.parent.iterdir():
-        if other != folder and (other / "started.json").exists():
-            require(load(other / "started.json")["reference"] != request["reference"])
     started = rt.timestamp(original["confirmation"]["checked_at_utc"])
     require(rt.timestamp(original["expires_utc"]) <= started + timedelta(days=3))
     rt.integer(plan["execution"]["max_new_generations"], 0, 15)
@@ -352,14 +498,47 @@ def execute(folder, config, request, maximum):
     deadline = time.monotonic() + seconds
 
     def worker(end, watch):
-        return executor.run_execution(value, deadline=min(end, deadline), watchdog=watch)
+        try:
+            (folder / "execution").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("existing attempt")
+        code = executor.run_execution(value, deadline=min(end, deadline), watchdog=watch)
+        if code == 1:
+            try:
+                save(
+                    folder / "refusal.json",
+                    {
+                        "round": folder.name,
+                        "executor_code": code,
+                        "approval_sha256": digest(canonical(request)),
+                        "journal": refusal_evidence(folder, plan),
+                    },
+                )
+            except (Exception, rt.DeadlineExpired):
+                # A missing or invalid receipt can never support ordinary closure.
+                pass
+        return code
 
-    code = rt.supervise(seconds, worker, unknown=3)
+    # Code 3 is a real A8 unknown outcome. Reserve 4 for supervisor uncertainty.
+    code = rt.supervise(seconds, worker, unknown=4)
+    evidence = {"worker_exited": code != 4, "executor_code": code if code != 4 else None}
     if code:
-        status = OUTCOMES[code]
+        status = OUTCOMES[code] if code != 4 else "unknown"
+        phase = "execution"
+        category = {1: "refusal_unverified", 2: "partial", 3: "unknown", 4: "worker_unknown"}[code]
+        if code == 1:
+            try:
+                receipt = load(folder / "refusal.json")
+                evidence["receipt_sha256"] = digest(canonical(receipt))
+                category = "preflight" if receipt["journal"] == "before_journal" else "pre_delete"
+            except (Exception, rt.DeadlineExpired):
+                pass
     else:
         # Keep the post-check within the same schedule and expiry budget.
         status = "post_failed"
+        phase = "post_check"
         try:
             require(
                 rt.supervise(
@@ -370,13 +549,63 @@ def execute(folder, config, request, maximum):
                 == 0
             )
             status = "cleanup_incomplete"
+            phase = "cleanup"
+            save(folder / "cleanup.json", {"rounds": sorted(previous)})
             require(previous == eligible(folder.parent, folder, config["runtime"]["uid"], maximum))
             cleanup(folder.parent, previous, config["runtime"]["uid"])
             status = "verified"
-        except (Exception, rt.DeadlineExpired):
-            pass
-    save(folder / "result.json", {"status": status, "at_utc": stamp(now())})
+        except (Exception, rt.DeadlineExpired) as error:
+            category = failure_category(error, phase)
+    if status != "verified":
+        evidence.update(phase=phase, category=category)
+    save(folder / "result.json", {"status": status, "at_utc": stamp(now()), **evidence})
     return status
+
+
+def close_round(folder, status, details, uid, maximum):
+    require(details["confirmed"] is True)
+    reason = details["reason"]
+    record = {"round": folder.name, "at_utc": stamp(now()), **details}
+    if reason == "exceptional":
+        fields_exact(
+            details,
+            "reason",
+            "confirmed",
+            "worker_stopped",
+            "local_checked",
+            "r2_checked",
+            "reference",
+        )
+        require(status in EXCEPTIONAL)
+        gate = load(folder / "request.json")["gate_ref"]
+        unused_comment(folder, gate, details["reference"], maximum)
+        record["status"] = status
+        record["preserve"] = []
+        # A crash can lose the final status after unlinking just part of the approved list.
+        if (
+            status == "cleanup_incomplete"
+            or os.path.lexists(folder / "cleanup.json")
+            or (status == "unknown" and os.path.lexists(folder / "post.json"))
+        ):
+            record["preserve"] = sorted(
+                other.name
+                for other in folder.parent.iterdir()
+                if other != folder
+                and (other / "closed.json").exists()
+                and not (other / "cleaned.json").exists()
+            )
+        check_exception(folder, record)
+    else:
+        fields_exact(details, "reason", "confirmed")
+        if reason == "next_backup_pass":
+            require(status == "verified")
+        elif reason == "no_delete":
+            require(status == "refused")
+            confirmed_refusal(folder)
+        else:
+            require(reason == "never_started" and status in ("survey_failed", "expired"))
+        record["copies"] = copies(folder, uid)
+    save(folder / "closed.json", record)
 
 
 def status_of(folder, maximum):
@@ -384,10 +613,16 @@ def status_of(folder, maximum):
         require(load(folder / "closed.json", maximum)["round"] == folder.name)
         return "closed"
     if os.path.lexists(folder / "result.json"):
-        result = load(folder / "result.json")["status"]
-        require(result in (*OUTCOMES, "post_failed", "cleanup_incomplete"))
-        return result
-    if os.path.lexists(folder / "started.json") or os.path.lexists(folder / "execution"):
+        try:
+            result = load(folder / "result.json")["status"]
+            require(result in ("verified", *EXCEPTIONAL))
+            return result
+        except (OSError, ValueError, KeyError, TypeError):
+            return "unknown"
+    if any(
+        os.path.lexists(folder / name)
+        for name in ("started.json", "execution", "refusal.json", "post", "cleanup.json")
+    ):
         return "unknown"
     if os.path.lexists(folder / "invalidated.json"):
         return "expired"
@@ -397,6 +632,23 @@ def status_of(folder, maximum):
     return "survey_failed"
 
 
+def log_failure(folder, uid, phase, category, error):
+    evidence = {
+        "phase": phase,
+        "category": category,
+        "at_utc": stamp(now()),
+        "round": folder.name,
+        "error_type": type(error).__name__,
+    }
+    if phase in ("survey_input", "planning") and (folder / "request.json").is_file():
+        save(folder / "failure.json", evidence)
+        return
+    failures = folder.parent / ".failures"
+    failures.mkdir(mode=0o700, exist_ok=True)
+    rt.private_directory(failures, uid)
+    save(failures / f"{time.time_ns()}.json", evidence)
+
+
 def dispatch(value):
     fields_exact(value, "action", "round", "bindings", "runtime", "details")
     name, action, details = value["round"], value["action"], value["details"]
@@ -404,7 +656,10 @@ def dispatch(value):
     bindings, runtime = value["bindings"], value["runtime"]
     rt.validate_bindings(bindings)
     rt.validate_runtime(runtime)
-    parent = rt.runtime_preflight(runtime, bindings)
+    try:
+        parent = rt.runtime_preflight(runtime, bindings)
+    except (ValueError, OSError) as error:
+        raise Refusal("runtime_preflight") from error
     uid = runtime["uid"]
     folder = parent / name
     maximum = output_budget(rt.limits_from(runtime["limits"]))
@@ -417,57 +672,101 @@ def dispatch(value):
         },
     }
     with _directory(parent) as fd, rt.private_workspace(parent):
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action == "survey":
-            eligible(parent, folder, uid, maximum)
-            return {"next": "review", **survey(folder, config, details, maximum)}
-        rt.private_directory(folder, uid)
-        status = status_of(folder, maximum)
-        if action == "execute":
-            require(status == "planned")
-            status = execute(folder, config, details, maximum)
-        elif action == "close":
-            fields_exact(details, "reason", "confirmed")
-            require(details["confirmed"] is True)
-            reason = details["reason"]
-            if reason == "next_backup_pass":
-                require(status == "verified")
+        phase = "busy"
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            phase = "round_state"
+            if action == "survey":
+                if os.path.lexists(folder):
+                    raise Refusal("attempt_exists")
+                phase = "previous_round"
+                eligible(parent, folder, uid, maximum)
+                phase = "survey_input"
+                return {"next": "review", **survey(folder, config, details, maximum)}
+            rt.private_directory(folder, uid)
+            status = status_of(folder, maximum)
+            if action == "execute":
+                require(status == "planned")
+                phase = "approval"
+                status = execute(folder, config, details, maximum)
+            elif action == "close":
+                phase = "closure"
+                close_round(folder, status, details, uid, maximum)
+                return {"next": "closed"}
             else:
-                require(reason == "never_started" and status in ("survey_failed", "expired"))
-            save(
-                folder / "closed.json",
-                {
-                    "round": name,
-                    "reason": reason,
-                    "confirmed": True,
-                    "at_utc": stamp(now()),
-                    "copies": copies(folder, uid),
-                },
-            )
-            status = "closed"
-        else:
-            require(action == "status")
-            fields_exact(details)
-        result = {"next": status}
-        if status in ("planned", "verified", "closed") and (folder / "summary.json").exists():
-            result = {**load(folder / "summary.json"), "next": status}
-            if status != "planned" and (folder / "post.json").exists():
-                result["added"] = load(folder / "post.json", maximum)["added"]
-        return result
+                require(action == "status")
+                fields_exact(details)
+            result = {"next": status}
+            if status in EXCEPTIONAL:
+                try:
+                    result["failure"] = load(folder / "result.json").get("category", status)
+                except (OSError, ValueError):
+                    result["failure"] = "worker_unknown"
+            elif status == "survey_failed" and (folder / "failure.json").exists():
+                result["failure"] = load(folder / "failure.json")["category"]
+            if status in ("planned", "verified") and (folder / "summary.json").exists():
+                result = {**load(folder / "summary.json"), "next": status}
+                if "cleanup" not in result:
+                    result["cleanup"] = cleanup_totals(load(folder / "copies.json", maximum))
+                if status != "planned" and (folder / "post.json").exists():
+                    result["added"] = load(folder / "post.json", maximum)["added"]
+            return result
+        except (Exception, rt.DeadlineExpired, KeyboardInterrupt) as error:
+            if phase == "survey_input" and (folder / "survey").exists():
+                phase = "planning"
+            category = failure_category(error, phase)
+            try:
+                log_failure(folder, uid, phase, category, error)
+            except (Exception, rt.DeadlineExpired):
+                # Diagnostic I/O must not hide the original refusal or trigger a retry.
+                pass
+            raise Refusal(category) from error
 
 
 def sanitized(result):
     if "total" in result:
         fields_exact(
-            result, "next", "total", "delete", "retain", "added", "pins", "expires_utc", "matched"
+            result,
+            "next",
+            "cleanup",
+            "total",
+            "delete",
+            "retain",
+            "added",
+            "pins",
+            "expires_utc",
+            "matched",
         )
-        for group in ("total", "delete", "retain", "added"):
+        for group in ("cleanup", "total", "delete", "retain", "added"):
             fields_exact(result[group], "count", "bytes")
             for part in result[group].values():
                 rt.integer(part, 0)
         rt.integer(result["pins"], 0)
         rt.timestamp(result["expires_utc"])
         require(result["matched"] is True)
+    elif "failure" in result:
+        fields_exact(result, "next", "failure")
+        require(
+            result["failure"]
+            in (
+                *EXCEPTIONAL,
+                "preflight",
+                "pre_delete",
+                "refusal_unverified",
+                "worker_unknown",
+                "planning",
+                "survey_input",
+                "collection",
+                "no_candidates",
+                "deletion_limit",
+                "post_check",
+                "cleanup",
+                "timeout",
+                "attempt_exists",
+                "busy",
+                "private_io",
+            )
+        )
     else:
         fields_exact(result, "next")
     return result
@@ -477,8 +776,10 @@ def main():
     try:
         require(len(sys.argv) == 1)
         result = sanitized(dispatch(rt.read_stdin()))
+    except Refusal as error:
+        result = {"next": "refused_check_status", "failure": error.category}
     except (Exception, rt.DeadlineExpired, KeyboardInterrupt):
-        result = {"next": "refused_check_status"}
+        result = {"next": "refused_check_status", "failure": "input_or_environment"}
     print(canonical(result).decode())
     return 0 if result["next"] in ("review", "planned", "verified", "closed") else 1
 
