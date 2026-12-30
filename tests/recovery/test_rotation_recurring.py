@@ -75,6 +75,44 @@ def close(data, name):
     assert call(data, "close", name, reason="next_backup_pass", confirmed=True)["next"] == "closed"
 
 
+@pytest.mark.parametrize("fragment", [b"", b'{"dump_filename":'])
+def test_interrupted_capture_preserves_entire_round(cycle, fragment):
+    with pytest.raises(ValueError):
+        prepare(cycle, execution=dict(EXECUTION, max_deletions=1))
+    folder = cycle["parent"] / "first"
+    captures = folder / "survey/captures"
+    dumps = list(captures.rglob("*.dump"))
+    assert len(dumps) > 1
+    manifest = dumps[0].parent / "manifest.json"
+    manifest.write_bytes(fragment)
+    assert call(cycle, "status")["next"] == "survey_failed"
+    with pytest.raises(ValueError):
+        call(cycle, "close", reason="never_started", confirmed=False)
+    with pytest.raises(ValueError):
+        prepare(cycle, "second")
+    assert call(cycle, "close", reason="never_started", confirmed=True)["next"] == "closed"
+    assert prepare(cycle, "second")["cleanup"] == {"count": 0, "bytes": 0}
+    assert monthly.load(cycle["parent"] / "second/copies.json") == {}
+    assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "verified"
+    assert manifest.read_bytes() == fragment
+    assert all(path.is_file() for path in dumps)
+
+
+def test_interruption_before_request_does_not_block_new_survey(cycle):
+    folder = cycle["parent"] / "first"
+    folder.mkdir(mode=0o700)
+    assert call(cycle, "status")["next"] == "survey_failed"
+    with pytest.raises(ValueError):
+        call(cycle, "close", reason="never_started", confirmed=False)
+    with pytest.raises(ValueError):
+        prepare(cycle, "second")
+    assert call(cycle, "close", reason="never_started", confirmed=True)["next"] == "closed"
+    assert prepare(cycle, "second")["cleanup"] == {"count": 0, "bytes": 0}
+    assert monthly.load(cycle["parent"] / "second/copies.json") == {}
+    assert not (folder / "request.json").exists()
+    assert not cycle["transport"].deletes
+
+
 def test_two_rounds(cycle):
     first = cycle["parent"] / "first"
     assert prepare(cycle)["delete"]["count"] > 0

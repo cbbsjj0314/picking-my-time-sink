@@ -508,12 +508,24 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
 | 상태 | Human 조치 |
 | --- | --- |
 | `planned` | 승인 대기. 변경된 pin과 만료된 plan은 폐기한다 |
-| `survey_failed`, `expired` | 실행에 진입하지 않았음을 확인한 뒤 `close`에 `{"reason":"never_started","confirmed":true}`를 전달한다 |
+| `survey_failed`, `expired` | 아래 조회 중단 절차에 따라 worker 종료와 삭제 미시작을 확인하고 일반 종료한다 |
 | `refused` | 아래 일반 종료의 증거를 모두 확인한다. 하나라도 불충분하면 예외 종료를 적용한다 |
 | `partial`, `unknown` | 삭제 일부 완료 또는 결과 불명이다. worker와 양쪽 inventory를 확인하고 예외 종료를 적용한다 |
 | `post_failed` | 사후 검증이 완료되지 않았다. 실제 보존·삭제 결과와 최신 backup 상태를 확인하고 예외 종료를 적용한다 |
 | `cleanup_incomplete` | 정리 도중 중단됐다. 이전 회차별 잔여 dump를 확인해 기록하고 예외 종료를 적용한다 |
 | `verified`, `closed` | 다음 정규 backup 성공을 확인해 앞 절의 종료를 기록하거나, 이미 기록한 종료 사유를 확인한다 |
+
+#### 조회 도중 중단된 회차
+
+1. Human이 조회 worker가 종료됐고 삭제 실행에 진입하지 않았음을 직접 확인한다.
+   회차 폴더만 생겼거나 `summary.json` 작성을 마치지 못해도 같은 절차를 적용한다.
+   `started.json` 또는 `execution`이 있거나 실행 여부가 불명확하면 예외 종료 절차를 따른다.
+2. 두 사실을 모두 확인한 경우에만 `action: "close"`에
+   `details: {"reason":"never_started","confirmed":true}`를 전달한다. `closed`를 확인하고 새 이름으로 조회한다.
+3. `request.json`이 없거나 비어 있는 manifest 등으로 사본 전체를 식별할 수 없으면
+   해당 회차의 dump를 모두 보존한다. `closed.json`의 `copies: null`은 자동 정리 제외를 뜻한다.
+   이미 일반 종료된 회차도 `request.json`이 없으면 다음 정리 목록에서 제외한다.
+   남아 있는 manifest나 dump를 직접 수정하거나 삭제하지 않는다.
 
 #### 삭제 미전송을 입증한 거부의 일반 종료
 

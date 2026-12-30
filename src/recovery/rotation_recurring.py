@@ -216,7 +216,8 @@ def eligible(parent, current, uid, maximum):
             check_exception(folder, closed)
             held.update(closed["preserve"])
             continue
-        require((folder / "request.json").is_file())
+        has_request = (folder / "request.json").is_file()
+        require(has_request or closed["reason"] == "never_started")
         if closed["reason"] == "next_backup_pass":
             require(load(folder / "result.json")["status"] == "verified")
             require((folder / "post.json").is_file() and (folder / "started.json").is_file())
@@ -226,6 +227,9 @@ def eligible(parent, current, uid, maximum):
             require(closed["reason"] == "never_started")
             require(not os.path.lexists(folder / "started.json"))
             require(not os.path.lexists(folder / "execution"))
+            # Also handle rounds closed by an older tool before request creation.
+            if closed["copies"] is None or not has_request:
+                continue
         if (folder / "cleaned.json").exists():
             require(load(folder / "cleaned.json")["sha256"] == digest(canonical(closed)))
             continue
@@ -597,14 +601,21 @@ def close_round(folder, status, details, uid, maximum):
         check_exception(folder, record)
     else:
         fields_exact(details, "reason", "confirmed")
-        if reason == "next_backup_pass":
-            require(status == "verified")
-        elif reason == "no_delete":
-            require(status == "refused")
-            confirmed_refusal(folder)
+        if reason == "never_started":
+            require(status in ("survey_failed", "expired"))
+            try:
+                load(folder / "request.json")
+                record["copies"] = copies(folder, uid)
+            except (OSError, ValueError, KeyError, TypeError):
+                # An incomplete survey cannot authorize cleanup of even a subset.
+                record["copies"] = None
         else:
-            require(reason == "never_started" and status in ("survey_failed", "expired"))
-        record["copies"] = copies(folder, uid)
+            if reason == "next_backup_pass":
+                require(status == "verified")
+            else:
+                require(reason == "no_delete" and status == "refused")
+                confirmed_refusal(folder)
+            record["copies"] = copies(folder, uid)
     save(folder / "closed.json", record)
 
 
@@ -627,8 +638,12 @@ def status_of(folder, maximum):
     if os.path.lexists(folder / "invalidated.json"):
         return "expired"
     if (folder / "summary.json").exists():
-        summary = load(folder / "summary.json")
-        return "expired" if now() >= rt.timestamp(summary["expires_utc"]) else "planned"
+        try:
+            summary = load(folder / "summary.json")
+            expiry = rt.timestamp(summary["expires_utc"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return "survey_failed"
+        return "expired" if now() >= expiry else "planned"
     return "survey_failed"
 
 
