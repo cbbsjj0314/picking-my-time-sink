@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import os
+import secrets
 import stat
 import sys
 import time
@@ -51,8 +53,37 @@ def stamp(value):
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def publish_exclusive(directory, source, target):
+    # A link/unlink pair can strand a two-link record that A8 must refuse.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux":
+        rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
+    elif sys.platform == "darwin":
+        rename, flag = libc.renameatx_np, 4  # RENAME_EXCL
+    else:
+        raise OSError("exclusive rename unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), directory, os.fsencode(target), flag) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def publish(path, payload):
+    """Stage privately on the same filesystem. Only the destination is a committed record."""
+    pending = path.with_name(f".pending-{secrets.token_hex(16)}")
+    rt.write_private(pending, payload)
+    try:
+        require(rt.private_file(pending, os.getuid(), len(payload)) == payload)
+        with _directory(path.parent) as fd:
+            publish_exclusive(fd, pending.name, path.name)
+            os.fsync(fd)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def save(path, value):
-    rt.write_private(path, canonical(value))
+    publish(path, canonical(value))
 
 
 def load(path, maximum=rt.INPUT_BYTES):
@@ -176,16 +207,62 @@ def confirmed_refusal(folder):
     require(unsigned["plan_sha256"] == started["digests"]["plan_sha256"])
 
 
+def recorded_comments(folder, current, maximum):
+    """The survey request is the first published record, even before collection."""
+    rt.private_directory(folder, os.getuid())
+    if folder != current:
+        closed = load(folder / "closed.json", maximum)
+        require(closed["round"] == folder.name and closed["confirmed"] is True)
+        require(
+            closed["reason"] in ("never_started", "no_delete", "next_backup_pass", "exceptional")
+        )
+        if not os.path.lexists(folder / "request.json"):
+            # A confirmed interruption before request publication has no approval history.
+            require(closed["reason"] == "never_started" and not closed["copies"])
+            require(
+                all(
+                    entry.name == "closed.json" or entry.name.startswith(".pending-")
+                    for entry in folder.iterdir()
+                )
+            )
+            return
+        if closed["reason"] == "exceptional":
+            yield closed["reference"]
+
+    request = load(folder / "request.json")
+    gate = request["gate_ref"]
+    confirmation = request["confirmation"]
+    require(confirmation["round"] == folder.name)
+    require(rt.normalized_pins(confirmation["pins"])["authority_ref"] == gate)
+    yield gate
+    if os.path.lexists(folder / "started.json"):
+        started = load(folder / "started.json")
+        require(comment(started["reference"]) == comment(gate) and started["reference"] != gate)
+        yield started["reference"]
+    else:
+        require(
+            not any(
+                os.path.lexists(folder / name)
+                for name in ("execution", "current.json", "result.json", "post.json")
+            )
+        )
+
+
 def unused_comment(folder, gate, reference, maximum):
     require(comment(reference) == comment(gate) and reference != gate)
     identifier = reference.split("#")[1]
-    for other in folder.parent.iterdir():
-        if os.path.lexists(other / "started.json"):
-            require(load(other / "started.json")["reference"].split("#")[1] != identifier)
-        if other != folder and os.path.lexists(other / "closed.json"):
-            closed = load(other / "closed.json", maximum)
-            if closed["reason"] == "exceptional":
-                require(closed["reference"].split("#")[1] != identifier)
+    try:
+        for other in folder.parent.iterdir():
+            if other.name == ".failures":
+                continue
+            for used in recorded_comments(other, folder, maximum):
+                comment(used)
+                if used.split("#")[1] == identifier:
+                    raise Refusal("comment_used")
+    except Refusal:
+        raise
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal("approval_history") from error
 
 
 def check_exception(folder, record):
@@ -353,7 +430,7 @@ def survey(folder, config, request, maximum):
     executor.check_rpo(manifests[inventory.newest_local(manifests)])
     rt.schedule_window(runtime["schedule"], 0)
     require(plan["pins"] == pins)
-    rt.write_private(folder / "plan.json", payload)
+    publish(folder / "plan.json", payload)
     unsigned = dict(
         config,
         mode="normal",
@@ -525,6 +602,11 @@ def execute(folder, config, request, maximum):
                 pass
         return code
 
+    def post_check(end, _):
+        # A killed verifier can leave its temporary copies in place.
+        with rt.private_workspace(folder):
+            return verify_result(folder, value, plan, min(end, deadline))
+
     # Code 3 is a real A8 unknown outcome. Reserve 4 for supervisor uncertainty.
     code = rt.supervise(seconds, worker, unknown=4)
     evidence = {"worker_exited": code != 4, "executor_code": code if code != 4 else None}
@@ -547,7 +629,7 @@ def execute(folder, config, request, maximum):
             require(
                 rt.supervise(
                     int(rt.remaining(deadline)),
-                    lambda end, _: verify_result(folder, value, plan, min(end, deadline)),
+                    post_check,
                     unknown=3,
                 )
                 == 0
@@ -620,16 +702,21 @@ def close_round(folder, status, details, uid, maximum):
 
 
 def status_of(folder, maximum):
-    if os.path.lexists(folder / "closed.json"):
-        require(load(folder / "closed.json", maximum)["round"] == folder.name)
-        return "closed"
-    if os.path.lexists(folder / "result.json"):
-        try:
-            result = load(folder / "result.json")["status"]
-            require(result in ("verified", *EXCEPTIONAL))
-            return result
-        except (OSError, ValueError, KeyError, TypeError):
-            return "unknown"
+    try:
+        if os.path.lexists(folder / "closed.json"):
+            closed = load(folder / "closed.json", maximum)
+            require(closed["round"] == folder.name and closed["confirmed"] is True)
+            return "closed"
+        if os.path.lexists(folder / "result.json"):
+            result = load(folder / "result.json")
+            require(result["status"] in ("verified", *EXCEPTIONAL))
+            rt.timestamp(result["at_utc"])
+            if result["status"] == "verified":
+                require(result["worker_exited"] is True)
+                rt.integer(result["executor_code"], 0, 0)
+            return result["status"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise Refusal("invalid_record") from error
     if any(
         os.path.lexists(folder / name)
         for name in ("started.json", "execution", "refusal.json", "post", "cleanup.json")

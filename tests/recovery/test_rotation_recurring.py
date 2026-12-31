@@ -1,7 +1,12 @@
 import multiprocessing
+import os
+import signal
+import stat
 import sys
+import tempfile
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import test_rotation_a8 as a8
@@ -582,3 +587,296 @@ def test_forked_pre_journal_refusal(cycle, monkeypatch):
     assert call(cycle, "execute", **approval(cycle))["next"] == "refused"
     assert ordinary(cycle)["next"] == "closed"
     assert prepare(cycle, "second")["cleanup"]["count"] > 0
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "request.json",
+        "plan.json",
+        "execution.json",
+        "copies.json",
+        "digests.json",
+        "summary.json",
+        "started.json",
+        "current.json",
+        "invalidated.json",
+        "refusal.json",
+        "post.json",
+        "cleanup.json",
+        "cleaned.json",
+        "result.json",
+        "closed.json",
+        "failure.json",
+    ],
+)
+@pytest.mark.parametrize("published", [False, True], ids=["before", "after"])
+def test_interrupted_publication(cycle, filename, monkeypatch, published):
+    folder = cycle["parent"] / "first"
+    folder.mkdir(mode=0o700)
+    final = folder / filename
+    payload = rt.canonical({"synthetic": 42})
+    publish = monthly.publish_exclusive
+
+    def interrupt(directory, source, target):
+        assert target == filename and not os.path.lexists(final)
+        assert rt.private_file(folder / source, os.getuid(), len(payload)) == payload
+        if published:
+            publish(directory, source, target)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    def child():
+        monthly.publish_exclusive = interrupt
+        monthly.publish(final, payload)
+
+    process = multiprocessing.get_context("fork").Process(target=child)
+    process.start()
+    process.join(timeout=5)
+    assert process.exitcode == -signal.SIGKILL
+    if not published:
+        assert not os.path.lexists(final)
+        monthly.publish(final, payload)
+    else:
+        assert list(folder.iterdir()) == [final]
+    assert monthly.load(final) == {"synthetic": 42}
+    assert stat.S_IMODE(final.stat().st_mode) == 0o600 and final.stat().st_nlink == 1
+
+    def compete(directory, source, target):
+        rt.write_private(folder / target, b"existing")
+        publish(directory, source, target)
+
+    monkeypatch.setattr(monthly, "publish_exclusive", compete)
+    with pytest.raises(FileExistsError):
+        monthly.save(folder / "other.json", {"changed": True})
+    assert (folder / "other.json").read_bytes() == b"existing"
+    assert (folder / "other.json").stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("filename", ["request.json", "plan.json", "summary.json", "closed.json"])
+def test_interrupted_survey_record_does_not_block_closure(cycle, monkeypatch, filename):
+    folder = cycle["parent"] / "first"
+    if filename == "closed.json":
+        with pytest.raises(ValueError):
+            prepare(cycle, execution=dict(EXECUTION, max_deletions=1))
+    publish = monthly.publish_exclusive
+
+    def partial_write(path, data):
+        with path.open("xb") as output:
+            output.write(data[:3])
+        raise OSError("interrupted staging")
+
+    def stop(directory, source, target):
+        if target == filename:
+            raise KeyboardInterrupt
+        publish(directory, source, target)
+
+    with monkeypatch.context() as patch:
+        if filename == "request.json":
+            patch.setattr(rt, "write_private", partial_write)
+        else:
+            patch.setattr(monthly, "publish_exclusive", stop)
+        with pytest.raises(ValueError):
+            if filename == "closed.json":
+                call(cycle, "close", reason="never_started", confirmed=True)
+            else:
+                prepare(cycle)
+    assert not (folder / filename).exists()
+    assert call(cycle, "status")["next"] == "survey_failed"
+    call(cycle, "close", reason="never_started", confirmed=True)
+    assert prepare(cycle, "second")["next"] == "review"
+    if filename == "request.json":
+        assert list(folder.glob(".pending-*"))
+        cycle["writer"].chmod(0o644)
+        assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "refused"
+    assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("filename", ["started.json", "current.json"])
+@pytest.mark.parametrize("boundary", ["rename", "directory_sync"])
+def test_execution_requires_durable_approval(cycle, monkeypatch, filename, boundary):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    publish, sync = monthly.publish_exclusive, os.fsync
+    published = False
+    invoked = []
+
+    def hook(directory, source, target):
+        nonlocal published
+        if target == filename and boundary == "rename":
+            raise OSError("interrupted")
+        publish(directory, source, target)
+        published = target == filename
+
+    def sync_hook(fd):
+        if published and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("not durable")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(monthly, "publish_exclusive", hook)
+        patch.setattr(os, "fsync", sync_hook)
+        patch.setattr(monthly.executor, "run_execution", lambda *_a, **_kw: invoked.append(1))
+        with pytest.raises(ValueError):
+            call(cycle, "execute", **approval(cycle))
+    assert not invoked and not cycle["transport"].deletes
+    if boundary == "directory_sync":
+        assert monthly.load(folder / filename)
+        assert (folder / filename).stat().st_nlink == 1
+    else:
+        assert not (folder / filename).exists()
+    if filename == "started.json" and boundary == "rename":
+        assert call(cycle, "status")["next"] == "planned"
+    else:
+        assert call(cycle, "status")["next"] == "unknown"
+        with pytest.raises(ValueError):
+            call(cycle, "execute", **approval(cycle))
+        assert exceptional(cycle)["next"] == "closed"
+        assert prepare(cycle, "second")["next"] == "review"
+
+
+@pytest.mark.parametrize("filename", ["result.json", "post.json", "cleanup.json"])
+def test_interrupted_completion_never_replays(cycle, monkeypatch, filename):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    publish = monthly.publish_exclusive
+
+    def stop(directory, source, target):
+        if target == filename:
+            raise OSError("interrupted")
+        publish(directory, source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(monthly, "publish_exclusive", stop)
+        if filename == "result.json":
+            with pytest.raises(ValueError):
+                call(cycle, "execute", **approval(cycle))
+        else:
+            call(cycle, "execute", **approval(cycle))
+    assert not (folder / filename).exists()
+    assert call(cycle, "status")["next"] in ("unknown", "post_failed", "cleanup_incomplete")
+    sent = list(cycle["transport"].deletes)
+    assert sent
+    with pytest.raises(ValueError):
+        call(cycle, "execute", **approval(cycle))
+    assert exceptional(cycle)["next"] == "closed"
+    for i in range(10):
+        add_generation(cycle, f"later-{i}", timedelta(seconds=100 - i))
+    assert prepare(cycle, "second")["cleanup"]["count"] == 0
+    assert cycle["transport"].deletes == sent
+
+
+def test_post_worker_killed_inside_verification_preserves_evidence(cycle, monkeypatch):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    original = tempfile.mkdtemp
+    parent_pid = os.getpid()
+    outcomes = []
+
+    def interrupt(*args, **kwargs):
+        root = Path(original(*args, **kwargs))
+        if (folder / "post").is_dir() and "-verify-" in root.name:
+            assert os.getpid() != parent_pid
+            (root / "evidence").write_bytes(b"synthetic")
+            os.kill(os.getpid(), signal.SIGKILL)
+        return str(root)
+
+    def supervise(seconds, work, *, unknown):
+        end = time.monotonic() + seconds
+        if not (folder / "execution").exists():
+            return work(end, None)
+        child = multiprocessing.get_context("fork").Process(target=work, args=(end, None))
+        child.start()
+        child.join(timeout=10)
+        outcomes.append(child.exitcode)
+        return unknown
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tempfile, "mkdtemp", interrupt)
+        patch.setattr(rt, "supervise", supervise)
+        assert call(cycle, "execute", **approval(cycle))["next"] == "post_failed"
+    assert outcomes == [-signal.SIGKILL]
+    evidence = next(folder.rglob("evidence"))
+    assert evidence.parent.parent == folder
+    assert set(cycle["parent"].iterdir()) == {folder}
+    dumps = list(folder.rglob("*.dump"))
+    journal = folder / "execution/journal.jsonl"
+    assert dumps and journal.exists()
+    with pytest.raises(ValueError):
+        prepare(cycle, "second")
+    assert exceptional(cycle)["next"] == "closed"
+    for i in range(10):
+        add_generation(cycle, f"later-{i}", timedelta(seconds=90 - i))
+    assert prepare(cycle, "second")["cleanup"] == {"count": 0, "bytes": 0}
+    assert evidence.read_bytes() == b"synthetic"
+    assert all(path.is_file() for path in [*dumps, journal])
+
+
+def test_renewal_does_not_release_old_gate_for_other_roles(cycle, monkeypatch):
+    prepare(cycle)
+    # No destructive approval was ever submitted in the first round.
+    later = monthly.now() + timedelta(hours=3)
+    with monkeypatch.context() as clock:
+        clock.setattr(monthly, "now", lambda: later)
+        call(cycle, "close", reason="never_started", confirmed=True)
+    renewed = APPROVAL.rsplit("-", 1)[0] + "-8"
+    pins = dict(PINS, authority_ref=renewed)
+    prepare(cycle, "second", gate_ref=renewed, confirmation=dict(confirm("second", 30), pins=pins))
+    request = approval(cycle, "second")
+    request["confirmation"]["pins"] = pins
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        call(cycle, "execute", "second", **{**request, "reference": APPROVAL})
+    assert not (cycle["parent"] / "second/started.json").exists()
+    assert not cycle["transport"].deletes
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "supervise", lambda *_, **options: options["unknown"])
+        assert call(cycle, "execute", "second", **request)["next"] == "unknown"
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        exceptional(cycle, "second", reference=APPROVAL)
+    assert exceptional(cycle, "second")["next"] == "closed"
+    assert not cycle["transport"].deletes
+    assert (
+        prepare(
+            cycle, "third", gate_ref=renewed, confirmation=dict(confirm("third", 30), pins=pins)
+        )["next"]
+        == "review"
+    )
+
+
+@pytest.mark.parametrize("case", ["truncated", "missing", "invalid", "unreadable"])
+def test_unverifiable_gate_history_refuses_approval(cycle, case):
+    with pytest.raises(ValueError):
+        prepare(cycle, execution=dict(EXECUTION, max_deletions=1))
+    call(cycle, "close", reason="never_started", confirmed=True)
+    prepare(cycle, "second")
+    path = cycle["parent"] / "first/request.json"
+    if case == "truncated":
+        path.write_bytes(b"{")
+    elif case == "missing":
+        path.unlink()
+    elif case == "invalid":
+        path.write_bytes(rt.canonical({**monthly.load(path), "gate_ref": "not-a-comment"}))
+    else:
+        path.chmod(0o644)
+    with pytest.raises(monthly.Refusal, match="approval_history"):
+        call(cycle, "execute", "second", **approval(cycle, "second"))
+    assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("filename", ["result.json", "started.json", "closed.json"])
+def test_corrupt_committed_authority_is_not_an_interruption(cycle, monkeypatch, filename):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "supervise", lambda *_, **options: options["unknown"])
+        assert call(cycle, "execute", **approval(cycle))["next"] == "unknown"
+    if filename == "closed.json":
+        exceptional(cycle)
+    path = folder / filename
+    path.write_bytes(b'{"fragment":')
+    category = "approval_history" if filename == "started.json" else "invalid_record"
+    with pytest.raises(monthly.Refusal, match=category):
+        exceptional(cycle)
+    with pytest.raises(ValueError):
+        prepare(cycle, "other")
+    assert path.read_bytes() == b'{"fragment":'
+    assert not cycle["transport"].deletes

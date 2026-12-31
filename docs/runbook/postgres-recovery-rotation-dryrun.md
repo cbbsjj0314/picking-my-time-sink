@@ -383,6 +383,9 @@ Attempt directories, captures, verification copies, plan 및 journal은 private�
 - 월간 `gate_ref`와 `pins.authority_ref`는 같은 Gate 1 comment URL이다. 이 URL은 절차의 근거다.
   실제 pin 목록과 확인 시각은 회차별 private `request.json`과 `started.json`에 각각 남긴다.
   매번 Human이 현재 목록을 직접 확인한다. 빈 목록도 명시한다.
+  유효한 Gate 1 comment는 여러 회차의 조회에 사용할 수 있다. 갱신 뒤에도 과거 Gate 1
+  comment는 Gate 2 또는 예외 종료에 사용할 수 없다. 실행하지 않고 끝낸 조회도 이력에 포함한다.
+  Gate 2와 예외 종료에는 회차와 역할마다 별도의 새 Human comment가 필요하다.
 - 위 [Private execution input](#private-execution-input)의 WSL2 checkout, 실행 계정, 별도 reader와
   writer, lock, storage 및 private 경계를 그대로 적용한다. 월간 전용 `private_parent`를 하나 정하고
   모든 회차에서 유지한다. 기존 A8 evidence, 원본, checkout 및 다른 자료와 분리한다.
@@ -505,6 +508,22 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
   `refusal.json`, `post.json`, `cleanup.json`을 대조한다. `worker_unknown`이면 worker의 실제 종료부터
   확인한다. `started.json`이 생성된 회차에서는 어떤 결과에서도 다시 실행하지 않는다.
 
+#### 실행 기록 게시가 중단됐을 때
+
+월간 도구는 회차 안에서 `0600` 임시 파일에 기록하고 파일 동기화와 single-link 검사를 마친 뒤
+원자적으로 최종 이름을 게시한다. 기존 이름이 있으면 중단한다. 게시 직후 directory를 동기화한다.
+`.pending-*`는 미게시 자료다. 그대로 보존한다. 승인·상태 기록으로 읽거나 최종 이름으로 옮기지 않는다.
+
+- 최종 이름의 기록이 없다면 같은 회차의 `status`와 실행 흔적을 먼저 확인한다.
+  `started.json` 게시 전 중단이면 실행 진입 전이다. 조회 도중 중단 절차 또는 승인 대기 절차를 따른다.
+  최종 `closed.json`이 없다면 직전 상태에서 요구하는 종료 근거를 다시 확인하고 `close`만 호출한다.
+- Executor는 `started.json`과 `current.json`을 모두 게시하고 directory까지 동기화한 뒤에만 시작한다.
+  `started.json`이 보이고 `result.json`이 없으면 `unknown`으로 취급한다.
+  Worker가 종료됐는지 확인한 뒤 아래 예외 종료 절차를 따른다. 삭제 재실행은 금지한다.
+- 이미 게시된 기록을 읽을 수 없거나 실행 결과와 승인 이력을 검증할 수 없으면
+  `invalid_record` 또는 `approval_history`에서 중단한다. `comment_used`이면 기존 승인 역할을 대조한다.
+  손상된 기록은 그대로 보존해 별도로 조사한다. 기록 편집, 덮어쓰기, 승인 우회를 허용하지 않는다.
+
 | 상태 | Human 조치 |
 | --- | --- |
 | `planned` | 승인 대기. 변경된 pin과 만료된 plan은 폐기한다 |
@@ -544,6 +563,10 @@ Human이 worker 정상 종료, executor 결과 1과 삭제 미전송을 확인�
 다음 회차의 정확한 승인 목록에 포함할 수 있다.
 
 #### 예외 종료
+
+사후 검증 worker의 임시 검증 자료는 현재 회차 안에 둔다. 강제 종료 뒤 남은 임시 directory와
+사본, journal을 유지한다. `post_failed` 또는 `unknown`의 확인 절차와 승인을 마친 뒤 새 이름으로 조회한다.
+이 자료를 지워서 다음 조회를 준비할 필요는 없다.
 
 1. Human이 worker의 실제 종료를 확인한다. Private journal, local, R2의 현재 상태를 각각 대조해
    보낸 요청, 확인된 결과, 불확실한 항목과 남은 사본을 private log에 남긴다.
