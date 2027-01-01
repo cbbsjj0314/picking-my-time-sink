@@ -368,3 +368,253 @@ Executor는 lock 전에 원본 evidence와 승인된 target subset으로 canonic
 L2 이후 exact remote absence, archive 보존, 비대상 inventory와 정상화한 generation의 A2 PASS를 확인한다. Gate R 이후 local/R2 inventory, journal, exact target absence, retained/pinned identities 및 newest retained A1/A2와 RPO를 확인한다. 실제 scheduler 결과 및 다음 backup의 건전성은 operator가 별도 관찰한다. Unknown 또는 partial 결과가 있으면 자동 보정 없이 Human decision으로 돌아간다.
 
 Attempt directories, captures, verification copies, plan 및 journal은 private으로 보존한다. Failed attempt directory는 새 실행에 재사용하지 않는다. Cleanup은 보존 기간, 근거 및 exact 삭제 대상을 별도로 승인한 뒤 수행한다. Public PR에는 sanitized evidence와 검증 결과만 남긴다.
+
+## 월간 수동 회차
+
+`recovery.rotation_recurring`은 Human이 매월 16~20일을 목표로 직접 호출한다.
+기존 8/7/4/3, pin, 6시간 RPO, 24시간 RTO와 A8의 lock, deadline, transport retry 규칙을 적용한다.
+설치, 조회, 삭제는 각각 아래 승인 범위에서만 가능하다. Scheduler에 등록하지 않는다.
+
+### 권한과 실행 준비
+
+- Human이 구현 PR에 직접 게시한 Gate 1 comment에서 승인한 merged revision, 별도 checkout,
+  실행 환경, 권한, 만료일을 확인한다. 최초 승인 상한은 2027-06-30이다. 변경 또는 만료 시 재승인받는다.
+  Gate 1은 설치와 회차별 pin 확인 절차에 따른 조회를 허용한다. 삭제는 매번 Gate 2가 필요하다.
+- 월간 `gate_ref`와 `pins.authority_ref`는 같은 Gate 1 comment URL이다. 이 URL은 절차의 근거다.
+  실제 pin 목록과 확인 시각은 회차별 private `request.json`과 `started.json`에 각각 남긴다.
+  매번 Human이 현재 목록을 직접 확인한다. 빈 목록도 명시한다.
+  유효한 Gate 1 comment는 여러 회차의 조회에 사용할 수 있다. 갱신 뒤에도 과거 Gate 1
+  comment는 Gate 2 또는 예외 종료에 사용할 수 없다. 실행하지 않고 끝낸 조회도 이력에 포함한다.
+  Gate 2와 예외 종료에는 회차와 역할마다 별도의 새 Human comment가 필요하다.
+  Gate 2나 예외 종료에 사용한 URL은 이후 조회의 Gate 1으로도 사용할 수 없다.
+- 위 [Private execution input](#private-execution-input)의 WSL2 checkout, 실행 계정, 별도 reader와
+  writer, lock, storage 및 private 경계를 그대로 적용한다. 월간 전용 `private_parent`를 하나 정하고
+  모든 회차에서 유지한다. 기존 A8 evidence, 원본, checkout 및 다른 자료와 분리한다.
+  처음에는 비어 있어야 한다. 동시 작업과 외부 writer를 배제하고 각 실행 전 실제 backup과
+  schedule, 남은 공간과 inode를 확인한다. 조회 사본 외에 executor와 사후 검증 사본도 필요하다.
+- `schedule.valid_until_utc`는 Human이 확인한 schedule 및 Gate 1 유효 범위 이내로 둔다.
+  `utc_slots`와 `guard_seconds`에 실제 backup, 지연 및 재시작 위험을 반영한다.
+  조회와 삭제는 각각 전체 시간 예산과 guard가 다음 slot 전에 들어갈 때만 시작한다.
+  계정 전체 비용 상한과 청구 기간도 별도로 확인한다.
+
+### Human 실행 순서
+
+각 단계마다 아래 형식으로 private JSON 한 개를 전달한다. `umask 077`을 적용하고
+입력 파일은 전용 회차 tree 외부의 안전한 위치에 둔다. 운영 값을 명령행에 직접 넣지 않는다.
+
+```bash
+env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
+  PYTHONPATH="<approved-checkout>/src" /usr/bin/python3.12 -B -P \
+  -m recovery.rotation_recurring < "<private-step-input>"
+```
+
+공통 최상위 field는 `action`, `round`, `bindings`, `runtime`, `details`다.
+`bindings`, `runtime`은 위 A8 표에서 채운다. `round`는 영숫자로 시작하는 새 이름이다.
+영숫자와 점, 밑줄, 하이픈을 사용하고 128자 이내로 정한다. 도구가 전용 parent 아래 같은 이름의
+새 directory를 만든다. 한 회차에서 같은 설정을 쓴다. UTC 값은 `YYYY-MM-DDTHH:MM:SSZ`로 쓴다.
+
+1. **조회**. `action: "survey"`에 다음 `details`를 채운다. 각 단계의 `confirmation`은 해당 회차와
+   새로 확인한 시각을 담는다. 도구는 입력 시점 기준 최근 15분 이내의 확인만 받는다.
+   아래 빈 pins는 실제로 보존할 milestone이 없는 경우의 예다.
+
+   ```json
+   {
+     "gate_ref": "<Gate 1 comment URL>",
+     "confirmation": {
+       "round": "<same round>",
+       "checked_at_utc": "<fresh UTC>",
+       "pins": {"authority_ref": "<Gate 1 comment URL>", "confirmed": true, "pins": []}
+     },
+     "writer_env": "<approved writer file>",
+     "execution": {
+       "max_deletions": 240,
+       "max_execution_seconds": 7200,
+       "max_lock_seconds": 1800,
+       "max_new_generations": 15
+     },
+     "expires_utc": "<approved cutoff UTC>"
+   }
+   ```
+
+   월간 예상 후보 약 160개에 여유를 두어 `max_deletions`를 240으로 예시했다.
+   상한이 실제 후보 수보다 작으면 plan 생성이 실패한다. 도구는 대상을 줄이지 않는다.
+   Human이 전체 후보와 window를 검토하고 이번 회차의 상한을 정한다.
+   만료는 첫 pin 확인부터 최대 72시간이며 추가 backup은 최대 15개다.
+   예상 조회 시간은 약 45분이다. 조회에는 reader만 사용한다. 후보가 없으면 plan 생성을 중단한다.
+
+2. **검토와 기록**. `next: review`에서 총량, 삭제, 보존, pin 수, 만료와 일치를 확인한다.
+   `cleanup.count`와 `cleanup.bytes`에서 이번 승인에 포함할 이전 dump 사본 수와 합계를 확인한다.
+   사본 용량은 dump 파일만 합산한다. 삭제·보존 대상 backup의 용량은 세 파일 기준이다.
+   `added`는 조회 시점 이후의 추가분으로 검증 완료 후 갱신된다.
+   승인 전 private `plan.json`, `execution.json`, `copies.json`의
+   정확한 대상과 조건을 검토한다. `digests.json`의 세 SHA-256과 회차, 직전 회차 결과를
+   private rotation log에 함께 commit한다. `execution.json`은 A8의 `approval`만 제외한
+   canonical input이다. `copies.json`은 이전 회차별 exact dump 상대 경로와 파일 identity를 담는다.
+
+3. **승인**. 현재 pin을 다시 확인한다. 달라졌으면 승인 절차를 멈추고 기존 plan을 폐기한다.
+   Human이 같은 구현 PR에 새 Gate 2 comment를 직접 게시한다. 해당 private log commit과
+   현재 pin 재확인을 명시하고, 그 commit에 결속된 plan 삭제, 사후 검증 및 exact 이전 사본 정리를
+   승인한다. 공개 수치는 개수와 용량으로 제한한다. 세 digest, pin 상세, 경로, ID는 private으로 유지한다.
+   두 comment의 작성자, 승인 범위, 실제 commit과 digest 일치 여부는 Human이 직접 대조한다.
+   CLI는 offline으로 형식, 같은 PR, comment 재사용과 승인 입력의 일치를 검사한다.
+
+4. **실행**. `action: "execute"`에 아래 `details`를 한 번 전달한다.
+   `digests`는 승인된 log commit에서 옮긴다. `confirmation`은 조회보다 늦은 새 확인이다.
+
+   ```json
+   {
+     "reference": "<Gate 2 comment URL>",
+     "log_commit": "<full private log commit SHA>",
+     "digests": {
+       "plan_sha256": "<approved plan digest>",
+       "execution_input_sha256": "<approved unsigned input digest>",
+       "copies_sha256": "<approved copy list digest>"
+     },
+     "confirmation": {
+       "round": "<same round>",
+       "checked_at_utc": "<new UTC>",
+       "pins": {"authority_ref": "<Gate 1 comment URL>", "confirmed": true, "pins": []}
+     }
+   }
+   ```
+
+   입력, 승인, 사본 목록, 실행 시간과 공간 검증을 통과하면 도구는 Gate 2 URL, log commit,
+   세 digest와 현재 pin 확인을 `invalidated.json`에 함께 게시한다. 게시 순간부터 같은 plan과
+   Gate 2 URL의 재사용을 차단한다. Directory 동기화를 마친 뒤에만 plan과 현재 pin을 비교한다.
+   게시 전 검증에서 거부되면 plan과 승인 URL은 유효 범위 내에서 다시 사용할 수 있다.
+   pin이 다르면 `pins_changed`로 중단한다. 일치하면 같은 호출에서만 실행을 계속한다.
+
+   `started.json`은 실행 시작 기록이다. 도구가 Gate 2 확인으로 만든 `current.json`을
+   executor가 삭제 직전마다 원본 pin과 대조한다. 기존 A8 normal 입력의 내부 `approval.gate`는
+   `R`이다. Monthly Gate 2 comment가 이 회차의 승인 근거다. 사후 검증까지 같은 실행 예산을 쓴다.
+   journal 완료 순서, 양쪽 target 부재와 retained/pin identity, 추가분과 최신본의 A1/A2,
+   최신본 RPO 및 재관찰 일치를 확인한다. 실패하면 다음 단계로 진행하지 않는다.
+
+5. **사본 정리와 종료**. 사후 검증 통과 뒤 같은 Gate 2의 사본 목록을 다시 대조해
+   이전 회차의 승인된 dump만 정리한다. 대상은 `survey/captures`, `execution/verification`,
+   `post`의 generation별 manifest가 지시하는 single-link regular dump다.
+   Manifest, checksum, plan, journal, report와 이번 회차 사본은 보존한다.
+   `verified`를 확인한 뒤 다음 정규 backup의 실제 성공을 확인하고
+   `action: "close"`에 `{"reason":"next_backup_pass","confirmed":true}`를 전달한다.
+   이 확인으로 다음 회차 정리 자격을 기록한다. 결과와 승인 comment를 private log에 남긴다.
+
+### 중단과 상태 확인
+
+출력이 유실되거나 exit가 0이 아니면 같은 회차에서 `action: "status"`, `details: {}`로 확인한다.
+`next: refused_check_status`는 호출이 거부됐다는 뜻이다. `next: refused`는 executor 결과다.
+`failure`는 짧은 분류만 표시한다. 출력에 운영 경로나 raw 오류를 복사하지 않는다.
+
+- 회차 생성 전에는 검증된 전용 parent의 `.failures/`에서 시각과 회차로 private 기록을 찾는다.
+  `pin_confirmation`, `expiry`, `schedule`, `previous_round`는 각각 현재 pin 확인, 만료 입력,
+  실행 window, 앞선 미종료 회차를 확인한다. `attempt_exists`이면 기존 회차의 상태부터 확인한다.
+  설정이나 실행 환경을 검증할 수 없거나 기록 공간이 부족하면 증거 기록도 실패할 수 있다.
+- 조회가 시작됐다면 회차의 `failure.json`과 `survey/`를 확인한다.
+  `deletion_limit`은 삭제 상한 초과, `no_candidates`는 후보 부재를 의미한다.
+  승인 거부와 종료 거부는 `.failures/`의 phase 및 category를 확인한다.
+- 실행 뒤에는 `started.json`, `result.json`, `execution/journal.jsonl`과 가능한 경우
+  `refusal.json`, `post.json`, `cleanup.json`을 대조한다. `worker_unknown`이면 worker의 실제 종료부터
+  확인한다. `started.json`이 생성된 회차에서는 어떤 결과에서도 다시 실행하지 않는다.
+
+#### 실행 기록 게시가 중단됐을 때
+
+월간 도구는 회차 안에서 `0600` 임시 파일에 기록하고 파일 동기화와 single-link 검사를 마친 뒤
+원자적으로 최종 이름을 게시한다. 기존 이름이 있으면 중단한다. 게시 직후 directory를 동기화한다.
+`.pending-*`는 미게시 자료다. 그대로 보존한다. 승인·상태 기록으로 읽거나 최종 이름으로 옮기지 않는다.
+
+- `invalidated.json` 게시 전에 중단되어 `planned`이면 pin 비교 요청이 제출되지 않은 것으로 본다.
+  Human이 현재 pin을 직접 다시 확인하고 새 확인 시각을 기록한다. 이전 확인 입력을 재전송하지 않는다.
+  pin과 승인 범위가 그대로이고 plan이 유효할 때만 새 `confirmation`으로 다시 시도한다.
+  pin이 바뀌었다면 실행을 중단하고 만료 후 일반 종료한다.
+- `invalidated.json`이 보이고 실행 흔적이 없어 `expired`이면 plan을 폐기한다.
+  게시 직후 동기화 실패, pin 불일치, `started.json` 게시 전 중단에도 Gate 2 URL은 이미 사용됐다.
+  `never_started` 종료 후에도 이 URL을 다른 회차나 예외 종료에 다시 제출할 수 없다.
+  아래 조회 중단 절차에 따라 worker 종료와 삭제 미시작을 확인하고 `never_started`로 종료한다.
+  새 회차에서 다시 조회하고 새 Gate 2 승인을 받는다.
+- 최종 `closed.json`이 없다면 직전 상태에서 요구하는 종료 근거를 다시 확인하고 `close`만 호출한다.
+- Executor는 `started.json`과 `current.json`을 모두 게시하고 directory까지 동기화한 뒤에만 시작한다.
+  `started.json`이 보이고 `result.json`이 없으면 `unknown`으로 취급한다.
+  Worker가 종료됐는지 확인한 뒤 아래 예외 종료 절차를 따른다. 삭제 재실행은 금지한다.
+- 이미 게시된 기록을 읽을 수 없거나 실행 결과와 승인 이력을 검증할 수 없으면
+  `invalid_record` 또는 `approval_history`에서 중단한다. `comment_used`이면 기존 승인 역할을 대조한다.
+  이전 버전의 `invalidated.json`에 pin 확인만 있으면 일치하는 `started.json`으로 승인 URL을 대조한다.
+  URL을 확인할 수 없으면 새 승인을 받더라도 중단한다.
+  손상된 기록은 그대로 보존해 별도로 조사한다. 기록 편집, 덮어쓰기, 승인 우회를 허용하지 않는다.
+
+| 상태 | Human 조치 |
+| --- | --- |
+| `planned` | 승인 대기. 실행 시도가 중단됐다면 위 절차에 따라 현재 pin을 다시 확인한다 |
+| `survey_failed`, `expired` | 아래 조회 중단 절차에 따라 worker 종료와 삭제 미시작을 확인하고 일반 종료한다 |
+| `refused` | 아래 일반 종료의 증거를 모두 확인한다. 하나라도 불충분하면 예외 종료를 적용한다 |
+| `partial`, `unknown` | 삭제 일부 완료 또는 결과 불명이다. worker와 양쪽 inventory를 확인하고 예외 종료를 적용한다 |
+| `post_failed` | 사후 검증이 완료되지 않았다. 실제 보존·삭제 결과와 최신 backup 상태를 확인하고 예외 종료를 적용한다 |
+| `cleanup_incomplete` | 정리 도중 중단됐다. 이전 회차별 잔여 dump를 확인해 기록하고 예외 종료를 적용한다 |
+| `verified`, `closed` | 다음 정규 backup 성공을 확인해 앞 절의 종료를 기록하거나, 이미 기록한 종료 사유를 확인한다 |
+
+#### 조회 도중 중단된 회차
+
+1. Human이 조회 worker가 종료됐고 삭제 실행에 진입하지 않았음을 직접 확인한다.
+   회차 폴더만 생겼거나 `summary.json` 작성을 마치지 못해도 같은 절차를 적용한다.
+   `started.json` 또는 `execution`이 있거나 실행 여부가 불명확하면 예외 종료 절차를 따른다.
+2. 두 사실을 모두 확인한 경우에만 `action: "close"`에
+   `details: {"reason":"never_started","confirmed":true}`를 전달한다. `closed`를 확인하고 새 이름으로 조회한다.
+3. `request.json`이 없거나 비어 있는 manifest 등으로 사본 전체를 식별할 수 없으면
+   해당 회차의 dump를 모두 보존한다. `closed.json`의 `copies: null`은 자동 정리 제외를 뜻한다.
+   이미 일반 종료된 회차도 `request.json`이 없으면 다음 정리 목록에서 제외한다.
+   남아 있는 manifest나 dump를 직접 수정하거나 삭제하지 않는다.
+
+#### 삭제 미전송을 입증한 거부의 일반 종료
+
+Human이 worker 정상 종료, executor 결과 1과 삭제 미전송을 확인하고 `close`의
+`details`로 `{"reason":"no_delete","confirmed":true}`를 전달한다.
+도구는 supervisor가 종료와 결과를 확인한 기록, worker가 반환 직전에 쓴 회차별 증거,
+실행 승인과 journal을 대조한다. 다음 두 경우만 일반 종료를 허용한다.
+
+- Journal 생성 전 거부(`preflight`). Worker가 실행 전후에 attempt directory가 없음을 관찰했고
+  종료 뒤에도 같은 사실을 확인한다. 기존 journal이 사라졌거나 빈 directory만 남으면 예외 종료가 필요하다.
+- 첫 삭제 전 거부(`pre_delete`). 원본 plan과 Gate 2에 결속된 start, 삭제 완료 0건의 정상적인
+  거부 finish가 있어야 한다. 중간에는 첫 요청의 intent와 그 요청에 대응하는 `not_sent` 쌍만 허용한다.
+
+`refusal.json` 게시 후 directory 동기화에 실패하면 파일이 보여도 `refusal_unverified`로 처리한다.
+증거 누락, 불일치, 읽기 실패, 손상(`refusal_unverified`) 또는 worker 종료 불명은 예외 종료로
+넘긴다. 이전 도구에서 남긴 `refused`에도 같은 기준을 적용한다. 일반 종료한 회차의 검증 사본은
+다음 회차의 정확한 승인 목록에 포함할 수 있다.
+
+#### 예외 종료
+
+사후 검증 worker의 임시 검증 자료는 현재 회차 안에 둔다. 강제 종료 뒤 남은 임시 directory와
+사본, journal을 유지한다. `post_failed` 또는 `unknown`의 확인 절차와 승인을 마친 뒤 새 이름으로 조회한다.
+이 자료를 지워서 다음 조회를 준비할 필요는 없다.
+
+1. Human이 worker의 실제 종료를 확인한다. Private journal, local, R2의 현재 상태를 각각 대조해
+   보낸 요청, 확인된 결과, 불확실한 항목과 남은 사본을 private log에 남긴다.
+   일치 여부를 확인하기 어려우면 중단한다. 자동 재시도, state 편집, 삭제 재개를 금지한다.
+2. Human이 같은 구현 PR에 이번 회차의 예외 종료만 승인하는 별도 comment를 직접 게시한다.
+   작성자와 대상 회차, 확인한 범위, 보존 및 새 조회에 한정된 결정을 직접 대조한다.
+   공개 comment에는 운영 상세를 넣지 않는다. Gate 1과 Gate 2, 이전 예외 종료의 comment는 재사용할 수 없다.
+3. `action: "close"`와 다음 `details`로 해당 결정을 한 번 기록한다.
+   CLI는 offline에서 URL 형식과 재사용을 검사하며 확인 항목은 모두 Human의 직접 확인이 필요하다.
+
+   ```json
+   {
+     "reason": "exceptional",
+     "confirmed": true,
+     "worker_stopped": true,
+     "local_checked": true,
+     "r2_checked": true,
+     "reference": "<separate Human approval comment URL>"
+   }
+   ```
+
+`closed.json`은 종료 결정과 시각을 보존한다. 예외 종료한 회차의 사본은 자동 정리에서 제외한다.
+정리 도중 중단됐거나 정리 시작 뒤 결과를 잃었다면 이전 회차의 남은 대상도 `preserve`에 기록해
+자동 정리에서 제외한다. 별도 Human 결정 전까지 사본과 기록을 그대로 유지한다.
+모든 `close`는 종료만 기록한다. 새 이름으로 pin을 다시 확인하고 새로 조회해 plan을 생성한다.
+추가 삭제에는 새 log commit과 새 Gate 2 comment가 필요하다. 예외 종료 comment로 삭제를 승인할 수 없다.
+
+미종료 회차가 있으면 새 조회를 차단한다. Recovery prefix 내부 불일치도 중단 사유다.
+Dashboard와 수량 차이가 있으면 Human이 prefix 외부 여부와 집계 시점을 별도로 확인하고
+결과만 기록한다. 약 7 GB에 도달하면 보존 정책 검토 근거를 남기고 다음 청구 기간 예상 비용이
+USD 1을 넘으면 Human이 주기 변경을 검토한다. 자동 변경은 없다.
+
+구현 검증은 `poetry run pytest tests/recovery/test_rotation_recurring.py`와
+`./scripts/check.sh`를 사용한다. Linux 전용 supervisor case는 Linux CI에서 확인한다.
