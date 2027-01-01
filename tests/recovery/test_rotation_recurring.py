@@ -250,7 +250,7 @@ def test_interrupted_pin_check_blocks_stale_approval(cycle, monkeypatch, stop):
     with pytest.raises(monthly.Refusal):
         call(cycle, "execute", **stale)
     assert compared == ([True] if stop == "mismatch" else [])
-    assert monthly.load(folder / "invalidated.json") == request["confirmation"]
+    assert monthly.load(folder / "invalidated.json") == request
     assert call(cycle, "status") == {"next": "expired"}
     assert not (folder / "started.json").exists()
     assert not cycle["transport"].deletes and cycle["transport"].objects == objects
@@ -263,6 +263,114 @@ def test_interrupted_pin_check_blocks_stale_approval(cycle, monkeypatch, stop):
     assert prepare(cycle, "second", confirmation=fresh)["next"] == "review"
     revised = monthly.load(cycle["parent"] / "second/plan.json")
     assert target in revised["retained"] and target not in revised["targets"]
+    replay = approval(cycle, "second")
+    replay["confirmation"] = dict(confirm("second", 1), pins=fresh["pins"])
+    replay["reference"] = stale["reference"]
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        call(cycle, "execute", "second", **replay)
+    assert not cycle["transport"].deletes
+    replay["reference"] = approval(cycle, "second")["reference"]
+    assert call(cycle, "execute", "second", **replay)["next"] == "verified"
+    assert (cycle["root"] / "completed" / target / "manifest.json").is_file()
+
+
+def test_legacy_confirmation_needs_matching_start_evidence(cycle, monkeypatch):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    request = approval(cycle)
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "supervise", lambda *_, **options: options["unknown"])
+        assert call(cycle, "execute", **request)["next"] == "unknown"
+    barrier = folder / "invalidated.json"
+    barrier.write_bytes(rt.canonical(request["confirmation"]))
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        exceptional(cycle, reference=request["reference"])
+    assert exceptional(cycle)["next"] == "closed"
+    assert prepare(cycle, "second")["next"] == "review"
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        call(
+            cycle,
+            "execute",
+            "second",
+            **{**approval(cycle, "second"), "reference": request["reference"]},
+        )
+    assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("damage", ["missing", "legacy", "changed", "unreadable"])
+def test_uncertain_pre_start_approval_blocks_reuse(cycle, damage):
+    prepare(cycle)
+    request = approval(cycle)
+    pin_candidate(cycle, request)
+    with pytest.raises(monthly.Refusal, match="pins_changed"):
+        call(cycle, "execute", **request)
+    call(cycle, "close", reason="never_started", confirmed=True)
+    path = cycle["parent"] / "first/invalidated.json"
+    if damage == "missing":
+        path.unlink()
+    elif damage == "legacy":
+        path.write_bytes(rt.canonical(request["confirmation"]))
+    elif damage == "changed":
+        path.write_bytes(rt.canonical({**request, "reference": request["reference"] + "9"}))
+    else:
+        path.chmod(0o644)
+    with pytest.raises(monthly.Refusal, match="approval_history"):
+        prepare(cycle, "second")
+    assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("stop", ["pins_changed", "start_write", "start_rename", "directory_sync"])
+def test_consumed_comment_cannot_authorize_another_round(cycle, monkeypatch, stop):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    request = approval(cycle)
+    publish, sync = monthly.publish_exclusive, os.fsync
+
+    def fail_write(*_):
+        raise OSError("start write failed")
+
+    def interrupt(directory, source, target):
+        if target == "started.json" and stop == "start_rename":
+            raise KeyboardInterrupt
+        publish(directory, source, target)
+        if target == "invalidated.json" and stop == "start_write":
+            patch.setattr(rt, "write_private", fail_write)
+
+    def fail_sync(fd):
+        if (folder / "invalidated.json").exists() and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        if stop == "pins_changed":
+            pin_candidate(cycle, request)
+        elif stop == "directory_sync":
+            patch.setattr(os, "fsync", fail_sync)
+        else:
+            patch.setattr(monthly, "publish_exclusive", interrupt)
+        with pytest.raises(monthly.Refusal):
+            call(cycle, "execute", **request)
+    assert call(cycle, "status")["next"] == "expired"
+    assert not (folder / "started.json").exists()
+    assert monthly.load(folder / "invalidated.json") == request
+    call(cycle, "close", reason="never_started", confirmed=True)
+    ref = request["reference"]
+    pins = dict(PINS, authority_ref=ref)
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        prepare(cycle, "second", gate_ref=ref, confirmation=dict(confirm("second", 30), pins=pins))
+    assert prepare(cycle, "second")["next"] == "review"
+    fresh = approval(cycle, "second")
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        call(cycle, "execute", "second", **{**fresh, "reference": request["reference"]})
+    assert not cycle["transport"].deletes
+    assert not (cycle["parent"] / "second/invalidated.json").exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(rt, "supervise", lambda *_, **options: options["unknown"])
+        assert call(cycle, "execute", "second", **fresh)["next"] == "unknown"
+    with pytest.raises(monthly.Refusal, match="comment_used"):
+        exceptional(cycle, "second", reference=request["reference"])
+    assert exceptional(cycle, "second")["next"] == "closed"
+    assert not cycle["transport"].deletes
 
 
 @pytest.mark.parametrize("fault", ["write", "rename", "directory_sync"])
@@ -309,7 +417,7 @@ def test_pin_comparison_requires_durable_barrier(cycle, monkeypatch, fault):
         pin_candidate(cycle, fresh)
         with pytest.raises(monthly.Refusal, match="pins_changed"):
             call(cycle, "execute", **fresh)
-        assert monthly.load(folder / "invalidated.json") == fresh["confirmation"]
+        assert monthly.load(folder / "invalidated.json") == fresh
         assert not cycle["transport"].deletes
 
 
@@ -686,6 +794,34 @@ def test_private_diagnostics_before_and_after_creation(cycle, monkeypatch, capsy
     failed = monthly.load(cycle["parent"] / "first/failure.json")
     assert failed["phase"] == "planning" and failed["category"] == "deletion_limit"
     assert call(cycle, "status")["failure"] == "deletion_limit"
+
+
+def test_unsynced_refusal_receipt_cannot_release_copies(cycle, monkeypatch):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    sync = os.fsync
+
+    def fail_sync(fd):
+        if (folder / "refusal.json").exists() and stat.S_ISDIR(os.fstat(fd).st_mode):
+            patch.setattr(os, "fsync", sync)
+            raise OSError("receipt directory sync failed")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_sync)
+        patch.setattr(monthly.executor, "run_execution", lambda *_a, **_kw: 1)
+        result = call(cycle, "execute", **approval(cycle))
+    assert result == {"next": "refused", "failure": "refusal_unverified"}
+    assert (folder / "refusal.json").is_file()
+    with pytest.raises(ValueError):
+        ordinary(cycle)
+    assert exceptional(cycle)["next"] == "closed"
+    retained = list(folder.rglob("*.dump"))
+    assert retained
+    assert prepare(cycle, "second")["cleanup"]["count"] == 0
+    assert not cycle["transport"].deletes
+    assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "verified"
+    assert all(path.is_file() for path in retained)
 
 
 @pytest.mark.parametrize("case", ["no_worker", "lost_exit", "contradictory_finish"])
