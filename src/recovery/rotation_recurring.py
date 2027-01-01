@@ -498,9 +498,6 @@ def authorize(folder, config, request, maximum):
     builder.validate_plan(plan)
     require(plan["execution"] == original["execution"])
     require(plan["pins"] == rt.normalized_pins(original["confirmation"]["pins"]))
-    if pins != plan["pins"]:
-        save(folder / "invalidated.json", request["confirmation"])
-        raise Refusal("pins_changed")
     previous = load(folder / "copies.json", maximum)
     require(digest(canonical(previous)) == approved["copies_sha256"])
     require(previous == eligible(folder.parent, folder, uid, maximum))
@@ -522,6 +519,10 @@ def authorize(folder, config, request, maximum):
         replace(limits, max_local_bytes=2 * limits.max_local_bytes),
         capture_count=2 * limits.max_local_entries,
     )
+    # Consume the plan durably before comparing pins, even if the comparison is interrupted.
+    save(folder / "invalidated.json", request["confirmation"])
+    if pins != plan["pins"]:
+        raise Refusal("pins_changed")
     # A8 re-reads the current pin file before destructive requests.
     save(folder / "started.json", request)
     save(folder / "current.json", pins)

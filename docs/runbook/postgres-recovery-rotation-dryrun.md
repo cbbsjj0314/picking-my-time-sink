@@ -477,7 +477,12 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
    }
    ```
 
-   `started.json`은 실행을 한 번으로 제한한다. 도구가 Gate 2 확인으로 만든 `current.json`을
+   도구는 입력, 승인, 사본 목록, 실행 시간과 공간을 검증한 뒤 현재 pin 확인 내용을
+   `invalidated.json`으로 게시하고 directory 동기화를 마친 다음에만 plan과 pin을 비교한다.
+   게시 시점에 plan의 재사용을 차단한다. 게시 전 검증에서 거부되면 plan은 유효 기간까지 유지된다.
+   pin이 다르면 `pins_changed`로 중단한다. 일치하면 같은 호출에서만 실행을 계속한다.
+
+   `started.json`은 실행 시작 기록이다. 도구가 Gate 2 확인으로 만든 `current.json`을
    executor가 삭제 직전마다 원본 pin과 대조한다. 기존 A8 normal 입력의 내부 `approval.gate`는
    `R`이다. Monthly Gate 2 comment가 이 회차의 승인 근거다. 사후 검증까지 같은 실행 예산을 쓴다.
    journal 완료 순서, 양쪽 target 부재와 retained/pin identity, 추가분과 최신본의 A1/A2,
@@ -514,9 +519,15 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
 원자적으로 최종 이름을 게시한다. 기존 이름이 있으면 중단한다. 게시 직후 directory를 동기화한다.
 `.pending-*`는 미게시 자료다. 그대로 보존한다. 승인·상태 기록으로 읽거나 최종 이름으로 옮기지 않는다.
 
-- 최종 이름의 기록이 없다면 같은 회차의 `status`와 실행 흔적을 먼저 확인한다.
-  `started.json` 게시 전 중단이면 실행 진입 전이다. 조회 도중 중단 절차 또는 승인 대기 절차를 따른다.
-  최종 `closed.json`이 없다면 직전 상태에서 요구하는 종료 근거를 다시 확인하고 `close`만 호출한다.
+- `invalidated.json` 게시 전에 중단되어 `planned`이면 pin 비교 요청이 제출되지 않은 것으로 본다.
+  Human이 현재 pin을 직접 다시 확인하고 새 확인 시각을 기록한다. 이전 확인 입력을 재전송하지 않는다.
+  pin과 승인 범위가 그대로이고 plan이 유효할 때만 새 `confirmation`으로 다시 시도한다.
+  pin이 바뀌었다면 실행을 중단하고 만료 후 일반 종료한다.
+- `invalidated.json`이 보이고 실행 흔적이 없어 `expired`이면 plan을 폐기한다.
+  게시 직후 동기화나 비교가 중단됐거나 pin이 일치해도 같은 plan으로 다시 실행할 수 없다.
+  아래 조회 중단 절차에 따라 worker 종료와 삭제 미시작을 확인하고 `never_started`로 종료한다.
+  새 회차에서 다시 조회하고 새 Gate 2 승인을 받는다.
+- 최종 `closed.json`이 없다면 직전 상태에서 요구하는 종료 근거를 다시 확인하고 `close`만 호출한다.
 - Executor는 `started.json`과 `current.json`을 모두 게시하고 directory까지 동기화한 뒤에만 시작한다.
   `started.json`이 보이고 `result.json`이 없으면 `unknown`으로 취급한다.
   Worker가 종료됐는지 확인한 뒤 아래 예외 종료 절차를 따른다. 삭제 재실행은 금지한다.
@@ -526,7 +537,7 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
 
 | 상태 | Human 조치 |
 | --- | --- |
-| `planned` | 승인 대기. 변경된 pin과 만료된 plan은 폐기한다 |
+| `planned` | 승인 대기. 실행 시도가 중단됐다면 위 절차에 따라 현재 pin을 다시 확인한다 |
 | `survey_failed`, `expired` | 아래 조회 중단 절차에 따라 worker 종료와 삭제 미시작을 확인하고 일반 종료한다 |
 | `refused` | 아래 일반 종료의 증거를 모두 확인한다. 하나라도 불충분하면 예외 종료를 적용한다 |
 | `partial`, `unknown` | 삭제 일부 완료 또는 결과 불명이다. worker와 양쪽 inventory를 확인하고 예외 종료를 적용한다 |

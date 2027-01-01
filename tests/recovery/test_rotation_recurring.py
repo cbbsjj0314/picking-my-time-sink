@@ -158,6 +158,16 @@ def test_no_survey_without_authority(cycle, case):
     assert not (cycle["parent"] / "first").exists()
 
 
+def pin_candidate(cycle, request):
+    plan = monthly.load(cycle["parent"] / "first/plan.json")
+    target = plan["targets"][0]
+    manifest = cycle["root"] / "completed" / target / "manifest.json"
+    pin = {"generation_id": target, "manifest_sha256": rt.digest(manifest.read_bytes())}
+    assert pin["manifest_sha256"] == plan["records"][target]["hashes"]["manifest.json"]
+    request["confirmation"]["pins"] = dict(PINS, pins=[pin])
+    return target
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -183,9 +193,7 @@ def test_gate_before_executor(cycle, case, monkeypatch):
         path = folder / f"{case}.json"
         path.write_bytes(path.read_bytes() + b" ")
     elif case == "pins":
-        request["confirmation"]["pins"] = dict(
-            PINS, pins=[{"generation_id": "new-pin", "manifest_sha256": "a" * 64}]
-        )
+        pin_candidate(cycle, request)
     elif case == "expired":
         later = monthly.now() + timedelta(hours=3)
         monkeypatch.setattr(monthly, "now", lambda: later)
@@ -199,6 +207,142 @@ def test_gate_before_executor(cycle, case, monkeypatch):
         with pytest.raises(ValueError):
             call(cycle, "execute", **approval(cycle))
     assert not (folder / "started.json").exists()
+    assert not cycle["transport"].deletes
+
+
+def observe_pin_comparison(patch, *, interrupt=False):
+    confirm_pins = monthly.confirmation
+    compared = []
+
+    class ObservedPins(dict):
+        def __ne__(self, expected):
+            changed = super().__ne__(expected)
+            compared.append(changed)
+            if changed and interrupt:
+                raise KeyboardInterrupt
+            return changed
+
+    patch.setattr(monthly, "confirmation", lambda *args: ObservedPins(confirm_pins(*args)))
+    return compared
+
+
+@pytest.mark.parametrize("stop", ["published", "mismatch"])
+def test_interrupted_pin_check_blocks_stale_approval(cycle, monkeypatch, stop):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    stale = approval(cycle)
+    request = approval(cycle)
+    target = pin_candidate(cycle, request)
+    objects = cycle["transport"].objects.copy()
+    publish = monthly.save
+
+    def stop_after_publish(path, record):
+        publish(path, record)
+        if path.name == "invalidated.json" and stop == "published":
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(monthly, "save", stop_after_publish)
+        compared = observe_pin_comparison(patch, interrupt=stop == "mismatch")
+        with pytest.raises(monthly.Refusal):
+            call(cycle, "execute", **request)
+
+    with pytest.raises(monthly.Refusal):
+        call(cycle, "execute", **stale)
+    assert compared == ([True] if stop == "mismatch" else [])
+    assert monthly.load(folder / "invalidated.json") == request["confirmation"]
+    assert call(cycle, "status") == {"next": "expired"}
+    assert not (folder / "started.json").exists()
+    assert not cycle["transport"].deletes and cycle["transport"].objects == objects
+    assert (cycle["root"] / "completed" / target / "manifest.json").is_file()
+    with pytest.raises(monthly.Refusal):
+        call(cycle, "close", reason="never_started", confirmed=False)
+    call(cycle, "close", reason="never_started", confirmed=True)
+    fresh = confirm("second", 30)
+    fresh["pins"] = request["confirmation"]["pins"]
+    assert prepare(cycle, "second", confirmation=fresh)["next"] == "review"
+    revised = monthly.load(cycle["parent"] / "second/plan.json")
+    assert target in revised["retained"] and target not in revised["targets"]
+
+
+@pytest.mark.parametrize("fault", ["write", "rename", "directory_sync"])
+def test_pin_comparison_requires_durable_barrier(cycle, monkeypatch, fault):
+    prepare(cycle)
+    folder = cycle["parent"] / "first"
+    request = approval(cycle)
+    request["confirmation"] = confirm("first", 10)
+    pin_candidate(cycle, request)
+    publish, sync = monthly.publish_exclusive, os.fsync
+    invoked = []
+
+    def fail_write(*_):
+        raise OSError("synthetic write failure")
+
+    def fail_rename(directory, source, target):
+        if target == "invalidated.json":
+            raise KeyboardInterrupt
+        publish(directory, source, target)
+
+    def fail_sync(fd):
+        if (folder / "invalidated.json").exists() and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("directory sync failed")
+        sync(fd)
+
+    with monkeypatch.context() as patch:
+        compared = observe_pin_comparison(patch)
+        patch.setattr(monthly.executor, "run_execution", lambda *_a, **_kw: invoked.append(1))
+        if fault == "write":
+            patch.setattr(rt, "write_private", fail_write)
+        elif fault == "rename":
+            patch.setattr(monthly, "publish_exclusive", fail_rename)
+        else:
+            patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(monthly.Refusal):
+            call(cycle, "execute", **request)
+    assert not compared and not invoked and not cycle["transport"].deletes
+    assert not (folder / "started.json").exists()
+    if fault == "directory_sync":
+        assert call(cycle, "status")["next"] == "expired"
+    else:
+        assert call(cycle, "status")["next"] == "planned"
+        fresh = approval(cycle)
+        pin_candidate(cycle, fresh)
+        with pytest.raises(monthly.Refusal, match="pins_changed"):
+            call(cycle, "execute", **fresh)
+        assert monthly.load(folder / "invalidated.json") == fresh["confirmation"]
+        assert not cycle["transport"].deletes
+
+
+@pytest.mark.parametrize("case", ["digest", "eligible", "approval", "schedule", "capacity"])
+def test_pre_boundary_refusal_keeps_the_plan(cycle, case, monkeypatch):
+    prepare(cycle)
+    request = approval(cycle)
+    pin_candidate(cycle, request)
+    folder = cycle["parent"] / "first"
+
+    def refuse(*_args, **_kwargs):
+        raise ValueError("synthetic precondition")
+
+    with monkeypatch.context() as patch:
+        if case == "digest":
+            request["digests"]["execution_input_sha256"] = "0" * 64
+        elif case == "eligible":
+            patch.setattr(monthly, "eligible", lambda *_: {"changed": {}})
+        elif case == "approval":
+            patch.setattr(monthly.executor, "check_approval", refuse)
+        elif case == "schedule":
+            patch.setattr(rt, "schedule_window", refuse)
+        else:
+            patch.setattr(rt, "check_capacity", refuse)
+        with pytest.raises(ValueError):
+            call(cycle, "execute", **request)
+    assert call(cycle, "status")["next"] == "planned"
+    assert not (folder / "invalidated.json").exists()
+    assert not (folder / "started.json").exists()
+    fresh = approval(cycle)
+    pin_candidate(cycle, fresh)
+    with pytest.raises(monthly.Refusal, match="pins_changed"):
+        call(cycle, "execute", **fresh)
     assert not cycle["transport"].deletes
 
 
@@ -725,7 +869,11 @@ def test_execution_requires_durable_approval(cycle, monkeypatch, filename, bound
     else:
         assert not (folder / filename).exists()
     if filename == "started.json" and boundary == "rename":
-        assert call(cycle, "status")["next"] == "planned"
+        assert call(cycle, "status")["next"] == "expired"
+        with pytest.raises(ValueError):
+            call(cycle, "execute", **approval(cycle))
+        call(cycle, "close", reason="never_started", confirmed=True)
+        assert prepare(cycle, "second")["next"] == "review"
     else:
         assert call(cycle, "status")["next"] == "unknown"
         with pytest.raises(ValueError):
