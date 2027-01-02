@@ -449,7 +449,13 @@ env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PYTHONNOUSERSITE=1 \
    승인 전 private `plan.json`, `execution.json`, `copies.json`의
    정확한 대상과 조건을 검토한다. `digests.json`의 세 SHA-256과 회차, 직전 회차 결과를
    private rotation log에 함께 commit한다. `execution.json`은 A8의 `approval`만 제외한
-   canonical input이다. `copies.json`은 이전 회차별 exact dump 상대 경로와 파일 identity를 담는다.
+   canonical input이다.
+
+   `closed.json`의 dump 상대 경로, inode, mode, 크기, mtime, ctime은 다음 조회 때도 일치해야 한다.
+   재시작으로 바뀔 수 있는 `st_dev`는 이 대조에서만 제외한다. 각 dump는 월간 전용 `private_parent`와
+   같은 filesystem에 있어야 하고 link 수는 1이어야 한다. 이번 `copies.json`에는 이전 회차별
+   `closed.json`의 SHA-256과 조회 시점의 상대 경로 및 `st_dev`를 포함한 전체 파일 identity를 담는다.
+   조회 뒤 장치 번호가 바뀌면 실행을 중단한다.
 
 3. **승인**. 현재 pin을 다시 확인한다. 달라졌으면 승인 절차를 멈추고 기존 plan을 폐기한다.
    Human이 같은 구현 PR에 새 Gate 2 comment를 직접 게시한다. 해당 private log commit과

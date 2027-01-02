@@ -111,6 +111,7 @@ def comment(url):
 
 def copies(folder, uid):
     """Only direct, single-link dump copies in tool-created verification trees."""
+    device = folder.parent.stat().st_dev
     result = {}
     for location in COPY_ROOTS:
         root = folder / location
@@ -134,8 +135,14 @@ def copies(folder, uid):
             with _directory(generation) as fd:
                 entry = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
                 require(stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1)
+                require(entry.st_dev == device)
                 result[str(path.relative_to(folder))] = list(_identity(entry))
     return result
+
+
+def closed_identities(entries):
+    # Only st_dev can change across mounts. Keep the full identity within an approval.
+    return {path: identity[1:] for path, identity in entries.items()}
 
 
 def refusal_evidence(folder, plan=None):
@@ -340,14 +347,16 @@ def eligible(parent, current, uid, maximum):
     for name in held:
         result.pop(name, None)
     for name, closed in result.items():
-        require(copies(parent / name, uid) == closed["copies"])
+        current_copies = copies(parent / name, uid)
+        require(closed_identities(current_copies) == closed["copies"])
+        result[name] = {"closed_sha256": digest(canonical(closed)), "copies": current_copies}
     return result
 
 
 def cleanup(parent, approved, uid):
-    for name, closed in approved.items():
+    for name, item in approved.items():
         folder = parent / name
-        for relative, expected in closed["copies"].items():
+        for relative, expected in item["copies"].items():
             path = folder / relative
             rt.private_directory(path.parent, uid)
             with _directory(path.parent) as fd:
@@ -356,7 +365,7 @@ def cleanup(parent, approved, uid):
                 require(list(_identity(info)) == expected)
                 os.unlink(path.name, dir_fd=fd)
                 os.fsync(fd)
-        save(folder / "cleaned.json", {"sha256": digest(canonical(closed))})
+        save(folder / "cleaned.json", {"sha256": item["closed_sha256"]})
 
 
 def cleanup_totals(approved):
@@ -728,7 +737,7 @@ def close_round(folder, status, details, uid, maximum):
                     raise Refusal("approval_history") from error
             try:
                 load(folder / "request.json")
-                record["copies"] = copies(folder, uid)
+                record["copies"] = closed_identities(copies(folder, uid))
             except (OSError, ValueError, KeyError, TypeError):
                 # An incomplete survey cannot authorize cleanup of even a subset.
                 record["copies"] = None
@@ -738,7 +747,7 @@ def close_round(folder, status, details, uid, maximum):
             else:
                 require(reason == "no_delete" and status == "refused")
                 confirmed_refusal(folder)
-            record["copies"] = copies(folder, uid)
+            record["copies"] = closed_identities(copies(folder, uid))
     save(folder / "closed.json", record)
 
 
