@@ -118,15 +118,37 @@ def test_interruption_before_request_does_not_block_new_survey(cycle):
     assert not cycle["transport"].deletes
 
 
-def test_two_rounds(cycle):
+def change_copy_device(monkeypatch, parent, *, foreign=False):
+    """Simulate a remount or a foreign dump without touching a real mount."""
+    original = os.stat
+    inodes = {path.stat().st_ino for path in (parent / "first").rglob("*.dump")}
+
+    def observed(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if (path == parent and not foreign) or info.st_ino in inodes:
+            fields = list(info)
+            fields[stat.ST_DEV] += 1
+            times = {"st_mtime_ns": info.st_mtime_ns, "st_ctime_ns": info.st_ctime_ns}
+            return os.stat_result(fields, times)
+        return info
+
+    monkeypatch.setattr(os, "stat", observed)
+
+
+@pytest.mark.parametrize("remounted", [False, True])
+def test_two_rounds(cycle, monkeypatch, remounted):
     first = cycle["parent"] / "first"
     assert prepare(cycle)["delete"]["count"] > 0
     with pytest.raises(ValueError):
         prepare(cycle, "other")
     add_generation(cycle, "recent", timedelta(minutes=2))
     assert call(cycle, "execute", **approval(cycle))["added"]["count"] == 1
-    close(cycle, "first")
-    assert monthly.copies(first, cycle["runtime"]["uid"])
+    with monkeypatch.context() as mount:
+        if remounted:
+            change_copy_device(mount, cycle["parent"])
+        close(cycle, "first")
+        before = monthly.copies(first, cycle["runtime"]["uid"])
+    closed = (first / "closed.json").read_bytes()
     extra = next(first.rglob("*.dump")).parent / "other.dump"
     extra.write_bytes(b"outside")
     records = list(first.rglob("manifest.json")) + [first / "execution/journal.jsonl"]
@@ -134,15 +156,30 @@ def test_two_rounds(cycle):
         add_generation(cycle, f"next-{i}", timedelta(seconds=100 - i))
     summary = prepare(cycle, "second")
     expected = monthly.copies(first, cycle["runtime"]["uid"])
+    assert expected and expected == {
+        path: [row[0] - int(remounted), *row[1:]] for path, row in before.items()
+    }
+    approved = monthly.load(cycle["parent"] / "second/copies.json")
+    assert approved["first"] == {"closed_sha256": rt.digest(closed), "copies": expected}
     assert summary["cleanup"] == {
         "count": len(expected),
         "bytes": sum(row[3] for row in expected.values()),
     }
     assert call(cycle, "execute", "second", **approval(cycle, "second"))["next"] == "verified"
     close(cycle, "second")
+    assert (first / "closed.json").read_bytes() == closed
+    assert monthly.load(first / "cleaned.json") == {"sha256": rt.digest(closed)}
     assert list(first.rglob("*.dump")) == [extra]
     assert all(path.is_file() for path in records)
     assert monthly.copies(cycle["parent"] / "second", cycle["runtime"]["uid"])
+    if remounted:
+        parent = cycle["parent"]
+        assert set(
+            monthly.eligible(parent, parent / "third", cycle["runtime"]["uid"], rt.INPUT_BYTES)
+        ) == {"second"}
+        (first / "cleaned.json").write_bytes(rt.canonical({"sha256": "0" * 64}))
+        with pytest.raises(monthly.Refusal, match="previous_round"):
+            prepare(cycle, "third")
 
 
 @pytest.mark.parametrize("case", ["absent", "other_round", "expired", "limit"])
@@ -524,7 +561,38 @@ def test_interrupted_round_blocks_progress(cycle, monkeypatch, case):
         close(cycle, "first")
 
 
-@pytest.mark.parametrize("case", ["open", "changed", "post"])
+@pytest.mark.parametrize(
+    "change", ["foreign", "path", "inode", "mode", "size", "mtime", "ctime", "links"]
+)
+def test_closed_copy_mismatch_blocks_survey(cycle, monkeypatch, change):
+    with pytest.raises(ValueError):
+        prepare(cycle, execution=dict(EXECUTION, max_deletions=1))
+    call(cycle, "close", reason="never_started", confirmed=True)
+    folder = cycle["parent"] / "first"
+    path = next(folder.rglob("*.dump"))
+    if change == "foreign":
+        change_copy_device(monkeypatch, cycle["parent"], foreign=True)
+    elif change == "links":
+        os.link(path, path.with_suffix(".link"))
+    elif change == "path":
+        path.parent.rename(path.parent.with_name("moved"))
+    else:
+        identity = monthly._identity
+        index = ["device", "inode", "mode", "size", "mtime", "ctime"].index(change)
+
+        def modified(info):
+            row = list(identity(info))
+            row[index] += 1
+            return tuple(row)
+
+        monkeypatch.setattr(monthly, "_identity", modified)
+    with pytest.raises(monthly.Refusal, match="previous_round"):
+        prepare(cycle, "second")
+    assert not cycle["transport"].deletes
+    assert not (folder / "cleaned.json").exists()
+
+
+@pytest.mark.parametrize("case", ["open", "changed", "device", "closed", "copies", "post"])
 def test_only_approved_closed_copies_after_verified_execution(cycle, case, monkeypatch):
     first = cycle["parent"] / "first"
     with pytest.raises(ValueError):
@@ -540,14 +608,23 @@ def test_only_approved_closed_copies_after_verified_execution(cycle, case, monke
     if case == "changed":
         path = next(first.rglob("*.dump"))
         path.write_bytes(path.read_bytes())
-        with pytest.raises(ValueError):
-            call(cycle, "execute", "second", **request)
-        assert not cycle["transport"].deletes
-    else:
+    elif case == "device":
+        change_copy_device(monkeypatch, cycle["parent"])
+    elif case == "closed":
+        path = first / "closed.json"
+        earlier = monthly.stamp(monthly.now() - timedelta(minutes=1))
+        path.write_bytes(rt.canonical(dict(monthly.load(path), at_utc=earlier)))
+    elif case == "copies":
+        (cycle["parent"] / "second/copies.json").write_bytes(b"{}")
+    if case == "post":
         monkeypatch.setattr(monthly, "verify_result", lambda *_: 1)
         assert call(cycle, "execute", "second", **request)["next"] == "post_failed"
         with pytest.raises(ValueError):
             prepare(cycle, "third")
+    else:
+        with pytest.raises(ValueError):
+            call(cycle, "execute", "second", **request)
+        assert not cycle["transport"].deletes
     assert monthly.copies(first, cycle["runtime"]["uid"])
 
 
